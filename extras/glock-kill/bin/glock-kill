@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""Fast Alt+F4 launcher for AWP-kill interactive sniper overlay."""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+OVERLAY_PY = Path.home() / ".local/share/glock-kill/glock_overlay.py"
+SOCK_PATH = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "glock-kill.sock")
+
+
+def _try_send(data: bytes) -> bool:
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(0.25)
+        sock.connect(SOCK_PATH)
+        sock.sendall(data)
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def _ensure_daemon() -> bool:
+    if os.path.exists(SOCK_PATH):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(0.1)
+            sock.connect(SOCK_PATH)
+            sock.close()
+            return True
+        except OSError:
+            sock.close()
+
+    env = os.environ.copy()
+    layer_lib = "/usr/lib/libgtk4-layer-shell.so"
+    if os.path.exists(layer_lib) and "libgtk4-layer-shell" not in env.get("LD_PRELOAD", ""):
+        prev = env.get("LD_PRELOAD", "")
+        env["LD_PRELOAD"] = f"{layer_lib}:{prev}" if prev else layer_lib
+
+    subprocess.Popen(
+        ["python3", str(OVERLAY_PY), "--daemon"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=env,
+        start_new_session=True,
+    )
+    deadline = time.monotonic() + 2.5
+    while time.monotonic() < deadline:
+        if os.path.exists(SOCK_PATH):
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock.settimeout(0.1)
+                sock.connect(SOCK_PATH)
+                sock.close()
+                return True
+            except OSError:
+                sock.close()
+        time.sleep(0.02)
+    return False
+
+
+def _hypr_json(args: list[str]) -> dict | list | None:
+    try:
+        out = subprocess.check_output(["hyprctl", *args, "-j"], text=True, timeout=0.5)
+        return json.loads(out)
+    except Exception:
+        return None
+
+
+def main() -> int:
+    if "--daemon" in sys.argv[1:]:
+        _ensure_daemon()
+        return 0
+
+    monitors = _hypr_json(["monitors"])
+    cursor = _hypr_json(["cursorpos"])
+    clients = _hypr_json(["clients"])
+
+    mon_info = {"id": 0, "x": 0, "y": 0, "width": 1920, "height": 1080}
+    if isinstance(monitors, list) and monitors:
+        mon_info = next((m for m in monitors if m.get("focused")), monitors[0])
+
+    mon_x = float(mon_info.get("x", 0))
+    mon_y = float(mon_info.get("y", 0))
+    mon_w = float(mon_info.get("width", 1920))
+    mon_h = float(mon_info.get("height", 1080))
+    mon_id = mon_info.get("id", 0)
+
+    visible_ws_ids: set[int] = set()
+    aw = mon_info.get("activeWorkspace") or {}
+    if isinstance(aw.get("id"), int):
+        visible_ws_ids.add(aw["id"])
+    sw = mon_info.get("specialWorkspace") or {}
+    if isinstance(sw.get("id"), int) and sw.get("name"):
+        visible_ws_ids.add(sw["id"])
+
+    cx = (float(cursor.get("x", mon_x + mon_w * 0.5)) - mon_x) if isinstance(cursor, dict) else mon_w * 0.5
+    cy = (float(cursor.get("y", mon_y + mon_h * 0.5)) - mon_y) if isinstance(cursor, dict) else mon_h * 0.5
+
+    candidates = []
+    if isinstance(clients, list):
+        filtered = []
+        for c in clients:
+            if not c.get("mapped") or c.get("hidden"):
+                continue
+            ws_id = (c.get("workspace") or {}).get("id")
+            if visible_ws_ids and ws_id not in visible_ws_ids:
+                continue
+            if c.get("monitor") is not None and c.get("monitor") != mon_id:
+                continue
+            filtered.append(c)
+
+        # Front-to-back Z-order: fullscreen first, then floating, then lowest focusHistoryID
+        filtered.sort(key=lambda c: (
+            0 if c.get("fullscreen", 0) else 1,
+            0 if c.get("floating") else 1,
+            int(c.get("focusHistoryID", 999)),
+        ))
+
+        for c in filtered:
+            at = c.get("at") or [0, 0]
+            size = c.get("size") or [0, 0]
+            app_name = c.get("title") or c.get("initialTitle") or c.get("class") or "Window"
+            candidates.append({
+                "address": c.get("address", ""),
+                "pid": int(c.get("pid") or 0),
+                "wx": float(at[0]),
+                "wy": float(at[1]),
+                "ww": float(size[0]),
+                "wh": float(size[1]),
+                "app": app_name,
+                "cls": c.get("class", ""),
+            })
+
+    payload = {
+        "action": "aim",
+        "mon_x": mon_x,
+        "mon_y": mon_y,
+        "mon_w": mon_w,
+        "mon_h": mon_h,
+        "cx": cx,
+        "cy": cy,
+        "windows": candidates,
+    }
+    raw = (json.dumps(payload) + "\n").encode("utf-8")
+
+    if _try_send(raw):
+        return 0
+    if _ensure_daemon() and _try_send(raw):
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

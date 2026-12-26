@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""Sync Axiom browser frosted-glass theme and colors with colorshell."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import re
+import signal
+import subprocess
+from pathlib import Path
+import sys
+
+HOME = Path.home()
+XDG_CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config"))
+XDG_DATA_HOME = Path(os.environ.get("XDG_DATA_HOME", HOME / ".local/share"))
+XDG_CACHE_HOME = Path(os.environ.get("XDG_CACHE_HOME", HOME / ".cache"))
+
+COLORSHELL_CONFIG = XDG_CONFIG_HOME / "colorshell" / "config.json"
+PYWAL_CACHE_PRIMARY = XDG_CACHE_HOME / "colorshell" / "colorends" / "pywal16" / "colors.json"
+PYWAL_CACHE_FALLBACK = XDG_CACHE_HOME / "wal" / "colors.json"
+FIREFOX_PALETTE = XDG_CACHE_HOME / "colorshell" / "firefox" / "palette.json"
+
+AXIOM_DIR = XDG_DATA_HOME / "axiom"
+AXIOM_THEME_FILE = AXIOM_DIR / "colorshell-theme.json"
+STATE_FILE = XDG_CACHE_HOME / "colorshell" / "axiom-theme-state.txt"
+
+
+def hex_to_srgb(value: str) -> tuple[float, float, float]:
+    h = value.strip().lstrip("#")
+    if len(h) == 3:
+        h = "".join(c * 2 for c in h)
+    return tuple(int(h[i : i + 2], 16) / 255.0 for i in (0, 2, 4))
+
+
+def srgb_to_hex(rgb: tuple[float, float, float]) -> str:
+    r, g, b = (max(0, min(255, round(x * 255))) for x in rgb)
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
+def srgb_to_lin(c: float) -> float:
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def lin_to_srgb(c: float) -> float:
+    c = max(0.0, min(1.0, c))
+    return 12.92 * c if c <= 0.0031308 else 1.055 * (c ** (1.0 / 2.4)) - 0.055
+
+
+def srgb_to_oklch(rgb: tuple[float, float, float]) -> tuple[float, float, float]:
+    r, g, b = (srgb_to_lin(x) for x in rgb)
+    l = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b
+    m = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b
+    s = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b
+    l_ = math.copysign(abs(l) ** (1.0 / 3.0), l)
+    m_ = math.copysign(abs(m) ** (1.0 / 3.0), m)
+    s_ = math.copysign(abs(s) ** (1.0 / 3.0), s)
+    L = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_
+    a = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_
+    b_ = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+    return L, math.hypot(a, b_), math.atan2(b_, a)
+
+
+def oklch_to_srgb(L: float, C: float, H: float) -> tuple[float, float, float]:
+    L = max(0.0, min(1.0, L))
+    C = max(0.0, C)
+    for scale in (1.0, 0.85, 0.7, 0.55, 0.4, 0.25, 0.1, 0.0):
+        c_try = C * scale
+        a = c_try * math.cos(H)
+        b_ = c_try * math.sin(H)
+        l_ = L + 0.3963377774 * a + 0.2158037573 * b_
+        m_ = L - 0.1055613458 * a - 0.0638541728 * b_
+        s_ = L - 0.0894841775 * a - 1.2914855480 * b_
+        l, m, s = l_ ** 3, m_ ** 3, s_ ** 3
+        r = +4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s
+        g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s
+        b = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+        if -0.002 <= r <= 1.002 and -0.002 <= g <= 1.002 and -0.002 <= b <= 1.002:
+            return (lin_to_srgb(r), lin_to_srgb(g), lin_to_srgb(b))
+    v = lin_to_srgb(L ** 3)
+    return (v, v, v)
+
+
+def mix_srgb(
+    c1: tuple[float, float, float], c2: tuple[float, float, float], t: float
+) -> tuple[float, float, float]:
+    return tuple(c1[i] * (1.0 - t) + c2[i] * t for i in range(3))
+
+
+def rel_luminance(rgb: tuple[float, float, float]) -> float:
+    r, g, b = (srgb_to_lin(x) for x in rgb)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def parse_css_color(expr: str) -> tuple[float, float, float]:
+    expr = expr.strip()
+    if expr.startswith("#"):
+        return hex_to_srgb(expr)
+    m = re.match(r"rgba?\(([^)]+)\)", expr, re.IGNORECASE)
+    if m:
+        parts = [p.strip() for p in re.split(r"[,\s/]+", m.group(1)) if p.strip()]
+        vals = [float(p.rstrip("%")) * (2.55 if p.endswith("%") else 1.0) for p in parts[:3]]
+        return tuple(max(0.0, min(1.0, v / 255.0)) for v in vals)
+    m = re.match(r"oklch\(([^)]+)\)", expr, re.IGNORECASE)
+    if m:
+        parts = [p.strip() for p in m.group(1).split("/")[0].split() if p.strip()]
+        L = float(parts[0].rstrip("%")) / (100.0 if parts[0].endswith("%") else 1.0)
+        C = float(parts[1])
+        H_deg = float(parts[2].rstrip("deg"))
+        return oklch_to_srgb(L, C, math.radians(H_deg))
+    raise ValueError(f"Unsupported color format: {expr}")
+
+
+def load_json(path: Path) -> dict | None:
+    if path.is_file():
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return None
+
+
+def compute_tokens(cfg: dict, wal: dict | None) -> tuple[bool, dict[str, str]]:
+    color_cfg = cfg.get("color", {})
+    engine = str(color_cfg.get("engine", "pywal16")).lower()
+    scheme_cfg = str(color_cfg.get("scheme", "")).lower()
+
+    if engine == "static" and isinstance(color_cfg.get("static"), dict):
+        st = color_cfg["static"]
+        bg_raw = parse_css_color(st.get("bg_primary", "#181825"))
+        sec_raw = parse_css_color(st.get("bg_secondary", "#1e1e2e"))
+        ter_raw = parse_css_color(st.get("bg_tertiary", "#313244"))
+        fg_raw = parse_css_color(st.get("fg_primary", "#cdd6f4"))
+        is_light = scheme_cfg == "light" or (scheme_cfg != "dark" and rel_luminance(bg_raw) > 0.45)
+        Lbg, Cbg, Hbg = srgb_to_oklch(bg_raw)
+        c1, c2, c3, c4, c5 = sec_raw, ter_raw, ter_raw, ter_raw, sec_raw
+        Lfg, Cfg, Hfg = srgb_to_oklch(fg_raw)
+    else:
+        if not wal:
+            raise RuntimeError("No colorshell pywal colors.json found")
+        special = wal["special"]
+        colors = wal["colors"]
+        bg_raw = hex_to_srgb(special["background"])
+        fg_raw = hex_to_srgb(special["foreground"])
+        c1 = hex_to_srgb(colors["color1"])
+        c2 = hex_to_srgb(colors["color2"])
+        c3 = hex_to_srgb(colors["color3"])
+        c4 = hex_to_srgb(colors["color4"])
+        c5 = hex_to_srgb(colors["color5"])
+        is_light = scheme_cfg == "light" or (scheme_cfg != "dark" and rel_luminance(bg_raw) > 0.45)
+        Lbg, Cbg, Hbg = srgb_to_oklch(bg_raw)
+        Lfg, Cfg, Hfg = srgb_to_oklch(fg_raw)
+
+    _, C1, H1 = srgb_to_oklch(c1)
+    L4, C4, H4 = srgb_to_oklch(c4)
+
+    if not is_light:
+        canvas_L = min(max(Lbg * 0.72, 0.115), 0.155)
+        canvas_C = min(max(C1, Cbg), 0.032)
+        canvas_H = H1 if C1 > 0.005 else Hbg
+        bg_canvas = oklch_to_srgb(canvas_L, canvas_C, canvas_H)
+        bg_elevated = oklch_to_srgb(canvas_L + 0.045, min(canvas_C + 0.006, 0.038), canvas_H)
+        bg_surface = oklch_to_srgb(canvas_L + 0.065, min(canvas_C + 0.008, 0.040), canvas_H)
+        bg_hover = oklch_to_srgb(canvas_L + 0.090, min(canvas_C + 0.010, 0.044), canvas_H)
+        bg_active = oklch_to_srgb(0.26, min(max(C4, 0.055), 0.088), H4)
+
+        fg_primary = oklch_to_srgb(0.945, min(Cfg, 0.015), Hfg)
+        fg_secondary = oklch_to_srgb(0.72, min(max(C4, 0.014), 0.028), H4)
+        fg_muted = oklch_to_srgb(0.55, min(max(C1, 0.012), 0.022), H4)
+        accent_primary = oklch_to_srgb(max(L4, 0.76), max(C4, 0.13), H4)
+        hairline = mix_srgb(bg_canvas, (1.0, 1.0, 1.0), 0.11)
+    else:
+        canvas_L = 0.925
+        canvas_C = min(max(C1, Cbg), 0.024)
+        canvas_H = H1 if C1 > 0.005 else Hbg
+        bg_canvas = oklch_to_srgb(canvas_L, canvas_C, canvas_H)
+        bg_elevated = oklch_to_srgb(0.965, min(canvas_C, 0.020), canvas_H)
+        bg_surface = oklch_to_srgb(0.985, min(canvas_C, 0.018), canvas_H)
+        bg_hover = oklch_to_srgb(0.885, min(canvas_C + 0.008, 0.032), canvas_H)
+        bg_active = oklch_to_srgb(0.845, min(max(C4, 0.055), 0.085), H4)
+
+        fg_primary = oklch_to_srgb(0.18, min(Cfg, 0.020), Hfg)
+        fg_secondary = oklch_to_srgb(0.42, min(max(C4, 0.018), 0.032), H4)
+        fg_muted = oklch_to_srgb(0.56, min(max(C1, 0.014), 0.024), H4)
+        accent_primary = oklch_to_srgb(min(max(L4, 0.45), 0.54), max(C4, 0.14), H4)
+        hairline = mix_srgb(bg_canvas, (0.0, 0.0, 0.0), 0.10)
+
+    active_tab_bg = mix_srgb(bg_elevated, accent_primary, 0.18)
+
+    tokens = {
+        "bgCanvas": srgb_to_hex(bg_canvas),
+        "bgElevated": srgb_to_hex(bg_elevated),
+        "bgSurface": srgb_to_hex(bg_surface),
+        "bgHover": srgb_to_hex(bg_hover),
+        "bgActive": srgb_to_hex(bg_active),
+        "activeTabBg": srgb_to_hex(active_tab_bg),
+        "fgPrimary": srgb_to_hex(fg_primary),
+        "fgSecondary": srgb_to_hex(fg_secondary),
+        "fgMuted": srgb_to_hex(fg_muted),
+        "accentPrimary": srgb_to_hex(accent_primary),
+        "hairline": srgb_to_hex(hairline),
+    }
+    return is_light, tokens
+
+
+def build_custom_css(is_light: bool, t: dict[str, str]) -> str:
+    glass_edge = "rgb(0 0 0 / .08)" if is_light else "rgb(255 255 255 / .08)"
+    shadow_col = "rgb(0 0 0 / .16)" if is_light else "rgb(0 0 0 / .42)"
+    return f"""/* Colorshell Frosted Glass Theme (auto-synced) */
+:root:not([data-incognito]) {{
+  --cs-canvas: {t['bgCanvas']};
+  --cs-elevated: {t['bgElevated']};
+  --cs-surface: {t['bgSurface']};
+  --cs-hover: {t['bgHover']};
+  --cs-active: {t['bgActive']};
+  --cs-tab-on: {t['activeTabBg']};
+  --cs-fg: {t['fgPrimary']};
+  --cs-fg2: {t['fgSecondary']};
+  --cs-fg3: {t['fgMuted']};
+  --cs-acc: {t['accentPrimary']};
+  --cs-line: {t['hairline']};
+  --bg: color-mix(in srgb, var(--cs-canvas) 62%, transparent);
+  --s1: color-mix(in srgb, var(--cs-surface) 68%, transparent);
+  --s2: color-mix(in srgb, var(--cs-hover) 80%, transparent);
+  --s3: color-mix(in srgb, var(--cs-active) 86%, transparent);
+  --pg: color-mix(in srgb, var(--cs-elevated) 68%, transparent);
+  --t1: var(--cs-fg);
+  --t2: var(--cs-fg2);
+  --t3: var(--cs-fg3);
+  --line: color-mix(in srgb, var(--cs-fg) 12%, transparent);
+}}
+:root:not([data-incognito]) body {{
+  background: color-mix(in srgb, var(--cs-canvas) 58%, transparent) !important;
+}}
+:root:not([data-incognito]) .content {{
+  background: color-mix(in srgb, var(--cs-elevated) 68%, transparent) !important;
+  border: 1px solid color-mix(in srgb, var(--cs-fg) 11%, transparent);
+  box-shadow: 0 10px 30px -12px {shadow_col}, inset 0 1px 0 {glass_edge};
+}}
+:root:not([data-incognito]) .tab:hover {{
+  background: color-mix(in srgb, var(--cs-fg) 8%, transparent);
+}}
+:root:not([data-incognito]) .tab.on {{
+  background: color-mix(in srgb, var(--cs-tab-on) 76%, transparent) !important;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--cs-acc) 42%, transparent), inset 0 1px 0 {glass_edge}, 0 2px 10px -4px {shadow_col};
+}}
+:root:not([data-incognito]) .omni {{
+  background: color-mix(in srgb, var(--cs-surface) 70%, transparent) !important;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--cs-fg) 11%, transparent), inset 0 1px 0 {glass_edge};
+}}
+:root:not([data-incognito]) .omni.focus {{
+  background: color-mix(in srgb, var(--cs-elevated) 86%, transparent) !important;
+  box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--cs-acc) 78%, transparent), 0 6px 20px -8px color-mix(in srgb, var(--cs-acc) 45%, transparent) !important;
+}}
+:root:not([data-incognito]) .bmbar {{
+  background: color-mix(in srgb, var(--cs-elevated) 46%, transparent);
+  border-radius: calc(var(--r) * 0.85);
+  margin: 0 var(--gap) 4px;
+  padding-inline: 6px;
+  border: 1px solid color-mix(in srgb, var(--cs-fg) 8%, transparent);
+}}
+:root:not([data-incognito]) .nt-search {{
+  background: color-mix(in srgb, var(--cs-surface) 74%, transparent) !important;
+  backdrop-filter: blur(18px) saturate(1.25);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--cs-fg) 12%, transparent), 0 12px 32px -14px {shadow_col};
+}}
+:root:not([data-incognito]) .tile .plate {{
+  background: color-mix(in srgb, var(--cs-surface) 72%, transparent);
+  border: 1px solid color-mix(in srgb, var(--cs-fg) 10%, transparent);
+  backdrop-filter: blur(14px) saturate(1.2);
+}}
+:root:not([data-incognito]) .sug,
+:root:not([data-incognito]) .ctx,
+:root:not([data-incognito]) .dl-pop,
+:root:not([data-incognito]) .set-pop,
+:root:not([data-incognito]) .island {{
+  background: color-mix(in srgb, var(--cs-elevated) 84%, transparent) !important;
+  backdrop-filter: blur(22px) saturate(1.3);
+  border: 1px solid color-mix(in srgb, var(--cs-fg) 13%, transparent);
+}}
+:root:not([data-incognito]) .ib:hover {{
+  background: color-mix(in srgb, var(--cs-fg) 10%, transparent);
+}}
+"""
+
+
+def notify_running_axiom() -> None:
+    try:
+        out = subprocess.check_output(["pgrep", "-x", "axiom-browser"], text=True)
+    except Exception:
+        return
+    for line in out.splitlines():
+        try:
+            os.kill(int(line.strip()), signal.SIGUSR1)
+        except Exception:
+            pass
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Sync Axiom frosted-glass theme with colorshell.")
+    parser.add_argument("--force", action="store_true", help="Write even if unchanged")
+    parser.add_argument("--quiet", action="store_true", help="Suppress logs")
+    parser.parse_args()
+
+    cfg = load_json(COLORSHELL_CONFIG) or {}
+    wal = load_json(PYWAL_CACHE_PRIMARY) or load_json(PYWAL_CACHE_FALLBACK)
+    if not wal and str(cfg.get("color", {}).get("engine", "pywal16")).lower() != "static":
+        return 0
+
+    is_light, t = compute_tokens(cfg, wal)
+    _, C_bg, H_bg = srgb_to_oklch(hex_to_srgb(t["bgCanvas"]))
+    hue_deg = round(math.degrees(H_bg) % 360.0, 1)
+    tint = round(min(max(C_bg, 0.0), 0.1), 4)
+    scheme = "light" if is_light else "dark"
+
+    payload = {
+        "appearance": {
+            "mode": scheme,
+            "oled": False,
+            "preset": "custom",
+            "accent": t["accentPrimary"],
+            "hue": hue_deg,
+            "tint": tint,
+            "bgKind": "theme",
+            "glass": 0.62,
+            "glassBlur": 20,
+            "colTab": "",
+            "colOmni": "",
+            "colText": "",
+            "colIcons": "",
+            "customCss": build_custom_css(is_light, t),
+        },
+        "colors": {
+            "window": t["bgCanvas"],
+            "page": t["bgElevated"],
+            "scheme": scheme,
+        },
+    }
+
+    encoded = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    sig = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    if (
+        not sys.argv[1:] or "--force" not in sys.argv
+    ) and STATE_FILE.is_file() and AXIOM_THEME_FILE.is_file():
+        if STATE_FILE.read_text(encoding="utf-8").strip() == sig:
+            return 0
+
+    AXIOM_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = AXIOM_DIR / ".colorshell-theme.tmp.json"
+    tmp.write_text(encoded, encoding="utf-8")
+    tmp.replace(AXIOM_THEME_FILE)
+
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    STATE_FILE.write_text(sig + "\n", encoding="utf-8")
+
+    notify_running_axiom()
+    if "--quiet" not in sys.argv:
+        print(
+            f"Synced Axiom colorshell theme (bg={t['bgCanvas']}, accent={t['accentPrimary']}, scheme={scheme})"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

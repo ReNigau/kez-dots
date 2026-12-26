@@ -1,0 +1,39 @@
+#!/usr/bin/bash
+set -euo pipefail
+
+# Prevent overlapping screenshot instances (including rapid double-press before slurp starts)
+exec 9>"${XDG_RUNTIME_DIR:-/tmp}/screenshot-region.lock"
+flock -n 9 || exit 0
+pgrep -x slurp >/dev/null && exit 0
+
+HYPRPICKER_PID=""
+cleanup() {
+    if [ -n "$HYPRPICKER_PID" ]; then
+        kill "$HYPRPICKER_PID" 2>/dev/null || true
+        wait "$HYPRPICKER_PID" 2>/dev/null || true
+        HYPRPICKER_PID=""
+    fi
+}
+trap cleanup EXIT INT TERM
+
+# Freeze the screen before starting region selection
+hyprpicker -r -z -d >/dev/null 2>&1 9>&- &
+HYPRPICKER_PID=$!
+
+# Wait until hyprpicker's freeze layer is mapped so slurp renders above it
+for _ in {1..50}; do
+    kill -0 "$HYPRPICKER_PID" 2>/dev/null || break
+    if hyprctl layers 2>/dev/null | grep -q "pid: $HYPRPICKER_PID"; then
+        sleep 0.03
+        break
+    fi
+    sleep 0.02
+done
+
+region=$(slurp -d -b '#00000066' -c '#ffffffcc' -s '#00000000' -w 2 9>&-) || exit 0
+[ -n "$region" ] || exit 0
+
+grim -g "$region" - 9>&- | wl-copy --type image/png 9>&-
+cleanup
+
+notify-send -a "Screenshot" -t 2500 "Скриншот" "Область скопирована в буфер обмена"

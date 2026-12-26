@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch colorshell palette changes for AyuGram theme sync
+
+[Path]
+PathChanged=%h/.cache/colorshell/colorends/pywal16/colors.json
+PathChanged=%h/.config/colorshell/config.json
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,60 @@
+{
+  "manifest_version": 2,
+  "name": "Colorshell Glass Sync",
+  "version": "1.0.0",
+  "description": "Live sync with colorshell palette, frosted glass browser theme, full-tab recoloring, custom New Tab, and 30+ customization options.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "colorshell-sync@strkz.local",
+      "strict_min_version": "115.0"
+    }
+  },
+  "icons": {
+    "48": "icons/icon48.png",
+    "96": "icons/icon96.png"
+  },
+  "permissions": [
+    "theme",
+    "tabs",
+    "storage",
+    "nativeMessaging",
+    "<all_urls>"
+  ],
+  "background": {
+    "scripts": [
+      "shared/defaults.js",
+      "shared/palette.js",
+      "background.js"
+    ],
+    "persistent": true
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "shared/defaults.js",
+        "shared/palette.js",
+        "content.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": false
+    }
+  ],
+  "chrome_url_overrides": {
+    "newtab": "newtab/newtab.html"
+  },
+  "browser_action": {
+    "default_popup": "popup/popup.html",
+    "default_icon": {
+      "48": "icons/icon48.png",
+      "96": "icons/icon96.png"
+    },
+    "default_title": "Colorshell Glass Sync"
+  },
+  "options_ui": {
+    "page": "options/options.html",
+    "open_in_tab": true
+  }
+}

@@ -1,0 +1,14 @@
+[General]
+Version=202
+ViewPropsTimestamp=2026,12,6,11,8,42.123
+
+[KFileDialog Settings]
+Places Icons Auto-resize=false
+Places Icons Static Size=22
+
+[MainWindow]
+MenuBar=Disabled
+
+[UiSettings]
+ColorScheme=Colorshell
+

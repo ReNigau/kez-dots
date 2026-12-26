@@ -1,0 +1,947 @@
+#!/usr/bin/env python3
+"""Generate and sync a seamless frosted-glass AyuGram theme with colorshell."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import zipfile
+import zlib
+from pathlib import Path
+
+HOME = Path.home()
+XDG_CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config"))
+XDG_DATA_HOME = Path(os.environ.get("XDG_DATA_HOME", HOME / ".local/share"))
+XDG_CACHE_HOME = Path(os.environ.get("XDG_CACHE_HOME", HOME / ".cache"))
+
+COLORSHELL_CONFIG = XDG_CONFIG_HOME / "colorshell" / "config.json"
+PYWAL_CACHE_PRIMARY = XDG_CACHE_HOME / "colorshell" / "colorends" / "pywal16" / "colors.json"
+PYWAL_CACHE_FALLBACK = XDG_CACHE_HOME / "wal" / "colors.json"
+
+OUT_DIR = XDG_CACHE_HOME / "colorshell" / "ayugram"
+THEME_TEXT_PATH = OUT_DIR / "colors.tdesktop-theme"
+BG_PNG_PATH = OUT_DIR / "background.png"
+THEME_ZIP_PATH = OUT_DIR / "colorshell-glass.tdesktop-theme"
+AYUGRAM_SHARE_THEME = XDG_DATA_HOME / "AyuGramDesktop" / "colorshell-glass.tdesktop-theme"
+STATE_FILE = OUT_DIR / "state.json"
+
+
+def hex_to_srgb(value: str) -> tuple[float, float, float]:
+    """Convert #RGB or #RRGGBB hex string into normalized sRGB tuple."""
+    h = value.strip().lstrip("#")
+    if len(h) == 3:
+        h = "".join(c * 2 for c in h)
+    if len(h) < 6:
+        raise ValueError(f"Invalid hex color: {value}")
+    return tuple(int(h[i : i + 2], 16) / 255.0 for i in (0, 2, 4))
+
+
+def srgb_to_hex(rgb: tuple[float, float, float], alpha: int | None = None) -> str:
+    """Format normalized sRGB tuple as #rrggbb or #rrggbbaa."""
+    r, g, b = (max(0, min(255, round(x * 255))) for x in rgb)
+    if alpha is None:
+        return f"#{r:02x}{g:02x}{b:02x}"
+    a = max(0, min(255, alpha))
+    return f"#{r:02x}{g:02x}{b:02x}{a:02x}"
+
+
+def srgb_to_lin(c: float) -> float:
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def lin_to_srgb(c: float) -> float:
+    c = max(0.0, min(1.0, c))
+    return 12.92 * c if c <= 0.0031308 else 1.055 * (c ** (1.0 / 2.4)) - 0.055
+
+
+def srgb_to_oklch(rgb: tuple[float, float, float]) -> tuple[float, float, float]:
+    """Convert sRGB to OKLCH (L in [0,1], C >= 0, H in radians)."""
+    r, g, b = (srgb_to_lin(x) for x in rgb)
+    l = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b
+    m = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b
+    s = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b
+    l_ = math.copysign(abs(l) ** (1.0 / 3.0), l)
+    m_ = math.copysign(abs(m) ** (1.0 / 3.0), m)
+    s_ = math.copysign(abs(s) ** (1.0 / 3.0), s)
+    L = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_
+    a = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_
+    b_ = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+    return L, math.hypot(a, b_), math.atan2(b_, a)
+
+
+def oklch_to_srgb(L: float, C: float, H: float) -> tuple[float, float, float]:
+    """Convert OKLCH to sRGB, reducing chroma if needed to stay in gamut."""
+    L = max(0.0, min(1.0, L))
+    C = max(0.0, C)
+    for scale in (1.0, 0.85, 0.7, 0.55, 0.4, 0.25, 0.1, 0.0):
+        c_try = C * scale
+        a = c_try * math.cos(H)
+        b_ = c_try * math.sin(H)
+        l_ = L + 0.3963377774 * a + 0.2158037573 * b_
+        m_ = L - 0.1055613458 * a - 0.0638541728 * b_
+        s_ = L - 0.0894841775 * a - 1.2914855480 * b_
+        l, m, s = l_ ** 3, m_ ** 3, s_ ** 3
+        r = +4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s
+        g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s
+        b = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+        if -0.002 <= r <= 1.002 and -0.002 <= g <= 1.002 and -0.002 <= b <= 1.002:
+            return (lin_to_srgb(r), lin_to_srgb(g), lin_to_srgb(b))
+    v = lin_to_srgb(L ** 3)
+    return (v, v, v)
+
+
+def mix_srgb(
+    c1: tuple[float, float, float], c2: tuple[float, float, float], t: float
+) -> tuple[float, float, float]:
+    return tuple(c1[i] * (1.0 - t) + c2[i] * t for i in range(3))
+
+
+def rel_luminance(rgb: tuple[float, float, float]) -> float:
+    r, g, b = (srgb_to_lin(x) for x in rgb)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def contrast_ratio(fg: tuple[float, float, float], bg: tuple[float, float, float]) -> float:
+    l1, l2 = rel_luminance(fg), rel_luminance(bg)
+    hi, lo = max(l1, l2), min(l1, l2)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def best_on_color(bg: tuple[float, float, float]) -> tuple[float, float, float]:
+    """Choose dark or white foreground maximizing contrast against bg."""
+    dark = hex_to_srgb("#0d0e14")
+    light = hex_to_srgb("#ffffff")
+    return dark if contrast_ratio(dark, bg) >= contrast_ratio(light, bg) else light
+
+
+def parse_css_color(expr: str) -> tuple[float, float, float]:
+    """Parse hex, rgb(a), or oklch CSS color values from colorshell config."""
+    import re
+
+    expr = expr.strip()
+    if expr.startswith("#"):
+        return hex_to_srgb(expr)
+    m = re.match(r"rgba?\(([^)]+)\)", expr, re.IGNORECASE)
+    if m:
+        parts = [p.strip() for p in re.split(r"[,\s/]+", m.group(1)) if p.strip()]
+        vals = [float(p.rstrip("%")) * (2.55 if p.endswith("%") else 1.0) for p in parts[:3]]
+        return tuple(max(0.0, min(1.0, v / 255.0)) for v in vals)
+    m = re.match(r"oklch\(([^)]+)\)", expr, re.IGNORECASE)
+    if m:
+        parts = [p.strip() for p in m.group(1).split("/")[0].split() if p.strip()]
+        L = float(parts[0].rstrip("%")) / (100.0 if parts[0].endswith("%") else 1.0)
+        C = float(parts[1])
+        H_deg = float(parts[2].rstrip("deg"))
+        return oklch_to_srgb(L, C, math.radians(H_deg))
+    raise ValueError(f"Unsupported color format: {expr}")
+
+
+def make_1x1_png(rgb: tuple[float, float, float]) -> bytes:
+    """Create a valid 1x1 RGB PNG matching the seamless canvas background."""
+    r, g, b = (max(0, min(255, round(x * 255))) for x in rgb)
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    raw = b"\x00" + bytes([r, g, b])
+    idat = zlib.compress(raw, level=9)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
+
+
+def load_colorshell_config() -> dict:
+    if COLORSHELL_CONFIG.is_file():
+        try:
+            return json.loads(COLORSHELL_CONFIG.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {}
+
+
+def load_wal_data() -> dict | None:
+    for path in (PYWAL_CACHE_PRIMARY, PYWAL_CACHE_FALLBACK):
+        if path.is_file():
+            try:
+                return json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+    return None
+
+
+def compute_tokens(cfg: dict, wal: dict | None) -> tuple[dict[str, str], tuple[float, float, float], bool]:
+    """Derive seamless glass tokens matching colorshell's OKLCH palette."""
+    color_cfg = cfg.get("color", {})
+    engine = str(color_cfg.get("engine", "pywal16")).lower()
+    scheme_cfg = str(color_cfg.get("scheme", "")).lower()
+
+    if engine == "static" and isinstance(color_cfg.get("static"), dict):
+        st = color_cfg["static"]
+        bg_raw = parse_css_color(st.get("bg_primary", "#181825"))
+        sec_raw = parse_css_color(st.get("bg_secondary", "#1e1e2e"))
+        ter_raw = parse_css_color(st.get("bg_tertiary", "#313244"))
+        fg_raw = parse_css_color(st.get("fg_primary", "#cdd6f4"))
+        is_light = scheme_cfg == "light" or (scheme_cfg != "dark" and rel_luminance(bg_raw) > 0.45)
+        Lbg, Cbg, Hbg = srgb_to_oklch(bg_raw)
+        Lter, Cter, Hter = srgb_to_oklch(ter_raw)
+        c1, c2, c3, c4, c5 = sec_raw, ter_raw, ter_raw, ter_raw, sec_raw
+        Lfg, Cfg, Hfg = srgb_to_oklch(fg_raw)
+    else:
+        if not wal:
+            raise RuntimeError("No colorshell pywal colors.json found")
+        special = wal["special"]
+        colors = wal["colors"]
+        bg_raw = hex_to_srgb(special["background"])
+        fg_raw = hex_to_srgb(special["foreground"])
+        c1 = hex_to_srgb(colors["color1"])
+        c2 = hex_to_srgb(colors["color2"])
+        c3 = hex_to_srgb(colors["color3"])
+        c4 = hex_to_srgb(colors["color4"])
+        c5 = hex_to_srgb(colors["color5"])
+        is_light = scheme_cfg == "light" or (scheme_cfg != "dark" and rel_luminance(bg_raw) > 0.45)
+        Lbg, Cbg, Hbg = srgb_to_oklch(bg_raw)
+        Lfg, Cfg, Hfg = srgb_to_oklch(fg_raw)
+
+    _, C1, H1 = srgb_to_oklch(c1)
+    _, C2, H2 = srgb_to_oklch(c2)
+    L3, C3, H3 = srgb_to_oklch(c3)
+    L4, C4, H4 = srgb_to_oklch(c4)
+    L5, C5, H5 = srgb_to_oklch(c5)
+    colorful = engine == "pywal16colorful"
+
+    if not is_light:
+        # Deep smoked glass canvas that lets Hyprland vibrancy + blur shine through cleanly
+        canvas_L = min(max(Lbg * 0.72, 0.115), 0.155)
+        canvas_C = min(max(C1, Cbg), 0.030)
+        canvas_H = H1 if C1 > 0.005 else Hbg
+        bg_canvas = oklch_to_srgb(canvas_L, canvas_C, canvas_H)
+
+        bg_elevated = oklch_to_srgb(canvas_L + 0.045, min(canvas_C + 0.006, 0.036), canvas_H)
+        bg_hover = oklch_to_srgb(canvas_L + 0.070, min(canvas_C + 0.008, 0.040), canvas_H)
+        bg_bubble_in = oklch_to_srgb(
+            canvas_L + 0.068,
+            min(C2 if colorful else C1, 0.034),
+            H2 if colorful else H1,
+        )
+        bg_bubble_out = oklch_to_srgb(0.255, min(max(C4, 0.055), 0.085), H4)
+        bg_bubble_sel = oklch_to_srgb(0.35, min(max(C4, 0.075), 0.11), H4)
+
+        fg_primary = oklch_to_srgb(0.945, min(Cfg, 0.015), Hfg)
+        fg_bold = oklch_to_srgb(0.975, min(Cfg, 0.010), Hfg)
+        fg_secondary = oklch_to_srgb(0.70, min(max(C4, 0.014), 0.028), H4)
+        fg_muted = oklch_to_srgb(0.54, min(max(C1, 0.012), 0.022), H4)
+
+        # Match colorshell's --m3-primary / --m3-secondary / --m3-tertiary
+        accent_bright = oklch_to_srgb(max(L4, 0.76), max(C4, 0.13), H4)
+        accent_secondary = oklch_to_srgb(max(L5, 0.74), max(C5, 0.11), H5)
+        accent_tertiary = oklch_to_srgb(max(L3, 0.75), max(C3, 0.11), H3)
+        accent_btn = oklch_to_srgb(0.54, max(C4, 0.12), H4)
+        accent_btn_over = oklch_to_srgb(0.59, max(C4, 0.13), H4)
+        accent_btn_ripple = oklch_to_srgb(0.64, max(C4, 0.13), H4)
+
+        glass_tint = (1.0, 1.0, 1.0)
+        hairline = srgb_to_hex(mix_srgb(bg_canvas, glass_tint, 0.10))
+        hover_overlay = srgb_to_hex(mix_srgb(bg_canvas, glass_tint, 0.06))
+        ripple_overlay = srgb_to_hex(mix_srgb(bg_canvas, glass_tint, 0.11))
+        pill_inactive = srgb_to_hex(mix_srgb(bg_canvas, glass_tint, 0.055))
+        pill_active = srgb_to_hex(mix_srgb(bg_canvas, glass_tint, 0.095))
+        scroll_bar = "#ffffff2c"
+        scroll_bar_over = "#ffffff52"
+        danger = hex_to_srgb("#f26d78")
+        positive = hex_to_srgb("#6bd68a")
+        warning = hex_to_srgb("#e8b86b")
+        mediaview_bg = "#0a0b10e8"
+    else:
+        canvas_L = 0.925
+        canvas_C = min(max(C1, Cbg), 0.024)
+        canvas_H = H1 if C1 > 0.005 else Hbg
+        bg_canvas = oklch_to_srgb(canvas_L, canvas_C, canvas_H)
+
+        bg_elevated = oklch_to_srgb(0.965, min(canvas_C, 0.020), canvas_H)
+        bg_hover = oklch_to_srgb(0.885, min(canvas_C + 0.008, 0.032), canvas_H)
+        bg_bubble_in = oklch_to_srgb(0.975, min(C2 if colorful else C1, 0.022), H2 if colorful else H1)
+        bg_bubble_out = oklch_to_srgb(0.845, min(max(C4, 0.055), 0.085), H4)
+        bg_bubble_sel = oklch_to_srgb(0.76, min(max(C4, 0.08), 0.11), H4)
+
+        fg_primary = oklch_to_srgb(0.18, min(Cfg, 0.020), Hfg)
+        fg_bold = oklch_to_srgb(0.12, min(Cfg, 0.015), Hfg)
+        fg_secondary = oklch_to_srgb(0.42, min(max(C4, 0.018), 0.032), H4)
+        fg_muted = oklch_to_srgb(0.56, min(max(C1, 0.014), 0.024), H4)
+
+        accent_bright = oklch_to_srgb(min(max(L4, 0.45), 0.54), max(C4, 0.14), H4)
+        accent_secondary = oklch_to_srgb(min(max(L5, 0.46), 0.54), max(C5, 0.12), H5)
+        accent_tertiary = oklch_to_srgb(min(max(L3, 0.46), 0.54), max(C3, 0.12), H3)
+        accent_btn = oklch_to_srgb(0.48, max(C4, 0.13), H4)
+        accent_btn_over = oklch_to_srgb(0.43, max(C4, 0.14), H4)
+        accent_btn_ripple = oklch_to_srgb(0.38, max(C4, 0.14), H4)
+
+        glass_tint = (0.0, 0.0, 0.0)
+        hairline = srgb_to_hex(mix_srgb(bg_canvas, glass_tint, 0.09))
+        hover_overlay = srgb_to_hex(mix_srgb(bg_canvas, glass_tint, 0.055))
+        ripple_overlay = srgb_to_hex(mix_srgb(bg_canvas, glass_tint, 0.10))
+        pill_inactive = srgb_to_hex(mix_srgb(bg_canvas, glass_tint, 0.045))
+        pill_active = srgb_to_hex(mix_srgb(bg_canvas, glass_tint, 0.08))
+        scroll_bar = "#0000002c"
+        scroll_bar_over = "#00000052"
+        danger = hex_to_srgb("#cf3c48")
+        positive = hex_to_srgb("#289448")
+        warning = hex_to_srgb("#b87b1e")
+        mediaview_bg = "#f4f5f8eb"
+
+    on_accent_bright = best_on_color(accent_bright)
+    on_accent_btn = best_on_color(accent_btn)
+    active_dialog_bg = srgb_to_hex(mix_srgb(bg_canvas, accent_bright, 0.22))
+    active_dialog_ripple = srgb_to_hex(mix_srgb(bg_canvas, accent_bright, 0.32))
+    menu_sep = "#ffffff14" if not is_light else "#00000014"
+    filter_border = srgb_to_hex(mix_srgb(bg_canvas, accent_bright, 0.45))
+
+    palette = {
+        "windowBg": srgb_to_hex(bg_canvas),
+        "windowFg": srgb_to_hex(fg_primary),
+        "windowBgOver": srgb_to_hex(bg_hover),
+        "windowBgRipple": srgb_to_hex(mix_srgb(bg_hover, glass_tint, 0.08)),
+        "windowFgOver": srgb_to_hex(fg_bold),
+        "windowSubTextFg": srgb_to_hex(fg_secondary),
+        "windowSubTextFgOver": srgb_to_hex(mix_srgb(fg_secondary, fg_primary, 0.35)),
+        "windowBoldFg": srgb_to_hex(fg_bold),
+        "windowBoldFgOver": srgb_to_hex(fg_bold),
+        "windowBgActive": srgb_to_hex(accent_bright),
+        "windowFgActive": srgb_to_hex(on_accent_bright),
+        "windowActiveTextFg": srgb_to_hex(accent_bright),
+        "windowShadowFg": "#000000",
+        "windowShadowFgFallback": srgb_to_hex(bg_canvas),
+        "shadowFg": "#00000000",
+        "slideFadeOutBg": "#0000003c",
+        "slideFadeOutShadowFg": "windowShadowFg",
+        "imageBg": "#000000",
+        "imageBgTransparent": "#ffffff",
+        "activeButtonBg": srgb_to_hex(accent_btn),
+        "activeButtonBgOver": srgb_to_hex(accent_btn_over),
+        "activeButtonBgRipple": srgb_to_hex(accent_btn_ripple),
+        "activeButtonFg": srgb_to_hex(on_accent_btn),
+        "activeButtonFgOver": srgb_to_hex(on_accent_btn),
+        "activeButtonSecondaryFg": srgb_to_hex(mix_srgb(on_accent_btn, accent_btn, 0.25)),
+        "activeButtonSecondaryFgOver": "activeButtonSecondaryFg",
+        "activeLineFg": srgb_to_hex(accent_bright),
+        "activeLineFgError": srgb_to_hex(danger),
+        "lightButtonBg": srgb_to_hex(bg_canvas),
+        "lightButtonBgOver": srgb_to_hex(bg_hover),
+        "lightButtonBgRipple": srgb_to_hex(mix_srgb(bg_hover, accent_bright, 0.14)),
+        "lightButtonFg": srgb_to_hex(accent_bright),
+        "lightButtonFgOver": "lightButtonFg",
+        "attentionButtonFg": srgb_to_hex(danger),
+        "attentionButtonFgOver": srgb_to_hex(danger),
+        "attentionButtonBgOver": srgb_to_hex(danger, 0x28),
+        "attentionButtonBgRipple": srgb_to_hex(danger, 0x3C),
+        "outlineButtonBg": "windowBg",
+        "outlineButtonBgOver": srgb_to_hex(bg_hover),
+        "outlineButtonOutlineFg": srgb_to_hex(accent_bright),
+        "outlineButtonBgRipple": "windowBgRipple",
+        "menuBg": srgb_to_hex(bg_elevated),
+        "menuBgOver": srgb_to_hex(bg_hover),
+        "menuBgRipple": srgb_to_hex(mix_srgb(bg_hover, glass_tint, 0.08)),
+        "menuIconFg": srgb_to_hex(fg_secondary),
+        "menuIconFgOver": srgb_to_hex(fg_bold),
+        "menuSubmenuArrowFg": srgb_to_hex(fg_secondary),
+        "menuFgDisabled": srgb_to_hex(fg_muted),
+        "menuSeparatorFg": menu_sep,
+        "scrollBarBg": scroll_bar,
+        "scrollBarBgOver": scroll_bar_over,
+        "scrollBg": "#00000000",
+        "scrollBgOver": "#00000000",
+        "smallCloseIconFg": srgb_to_hex(fg_muted),
+        "smallCloseIconFgOver": srgb_to_hex(fg_primary),
+        "radialFg": "windowFgActive",
+        "radialBg": "#00000056",
+        "placeholderFg": srgb_to_hex(fg_muted),
+        "placeholderFgActive": srgb_to_hex(fg_muted),
+        "inputBorderFg": hairline,
+        "filterInputBorderFg": filter_border,
+        "filterInputInactiveBg": pill_inactive,
+        "filterInputActiveBg": pill_active,
+        "checkboxFg": srgb_to_hex(fg_muted),
+        "sliderBgInactive": srgb_to_hex(mix_srgb(bg_elevated, fg_muted, 0.35)),
+        "sliderBgActive": srgb_to_hex(accent_bright),
+        "tooltipBg": srgb_to_hex(bg_elevated),
+        "tooltipFg": srgb_to_hex(fg_primary),
+        "tooltipBorderFg": hairline,
+        "titleShadow": "#00000000",
+        "titleBg": srgb_to_hex(bg_canvas),
+        "titleBgActive": srgb_to_hex(bg_canvas),
+        "titleButtonBg": "titleBg",
+        "titleButtonFg": srgb_to_hex(fg_secondary),
+        "titleButtonBgOver": hover_overlay,
+        "titleButtonFgOver": srgb_to_hex(fg_bold),
+        "titleButtonBgActive": "titleBgActive",
+        "titleButtonFgActive": "titleButtonFg",
+        "titleButtonBgActiveOver": hover_overlay,
+        "titleButtonFgActiveOver": "titleButtonFgOver",
+        "titleButtonCloseBg": "titleButtonBg",
+        "titleButtonCloseFg": "titleButtonFg",
+        "titleButtonCloseBgOver": srgb_to_hex(danger),
+        "titleButtonCloseFgOver": "#ffffff",
+        "titleButtonCloseBgActive": "titleBgActive",
+        "titleButtonCloseFgActive": "titleButtonCloseFg",
+        "titleButtonCloseBgActiveOver": srgb_to_hex(danger),
+        "titleButtonCloseFgActiveOver": "#ffffff",
+        "titleFg": srgb_to_hex(fg_muted),
+        "titleFgActive": srgb_to_hex(fg_secondary),
+        "trayCounterBg": srgb_to_hex(danger),
+        "trayCounterBgMute": srgb_to_hex(fg_muted),
+        "trayCounterFg": "#ffffff",
+        "trayCounterBgMacInvert": "#ffffff",
+        "trayCounterFgMacInvert": "#ffffff01",
+        "layerBg": "#0000007f",
+        "cancelIconFg": srgb_to_hex(fg_secondary),
+        "cancelIconFgOver": srgb_to_hex(fg_bold),
+        "boxBg": srgb_to_hex(bg_elevated),
+        "boxTextFg": "windowFg",
+        "boxTextFgGood": srgb_to_hex(accent_bright),
+        "boxTextFgError": srgb_to_hex(danger),
+        "boxTitleFg": srgb_to_hex(fg_bold),
+        "boxSearchBg": srgb_to_hex(bg_elevated),
+        "boxTitleAdditionalFg": srgb_to_hex(fg_secondary),
+        "boxTitleCloseFg": "cancelIconFg",
+        "boxTitleCloseFgOver": "cancelIconFgOver",
+        "membersAboutLimitFg": srgb_to_hex(fg_secondary),
+        "contactsBg": srgb_to_hex(bg_elevated),
+        "contactsBgOver": srgb_to_hex(bg_hover),
+        "contactsNameFg": "boxTextFg",
+        "contactsStatusFg": srgb_to_hex(fg_secondary),
+        "contactsStatusFgOver": srgb_to_hex(fg_secondary),
+        "contactsStatusFgOnline": srgb_to_hex(accent_bright),
+        "photoCropFadeBg": "layerBg",
+        "photoCropPointFg": "#ffffff7f",
+        "callArrowFg": srgb_to_hex(accent_bright),
+        "callArrowMissedFg": srgb_to_hex(danger),
+        "introBg": "windowBg",
+        "introTitleFg": srgb_to_hex(fg_bold),
+        "introDescriptionFg": srgb_to_hex(fg_secondary),
+        "introErrorFg": srgb_to_hex(danger),
+        "introCoverTopBg": srgb_to_hex(bg_bubble_out),
+        "introCoverBottomBg": srgb_to_hex(accent_btn),
+        "introCoverIconsFg": srgb_to_hex(accent_bright),
+        "introCoverPlaneTrace": srgb_to_hex(accent_bright, 0x80),
+        "introCoverPlaneInner": srgb_to_hex(fg_primary),
+        "introCoverPlaneOuter": srgb_to_hex(fg_secondary),
+        "introCoverPlaneTop": "#ffffff",
+        "dialogsMenuIconFg": "menuIconFg",
+        "dialogsMenuIconFgOver": "menuIconFgOver",
+        "dialogsBg": "windowBg",
+        "dialogsNameFg": srgb_to_hex(fg_primary),
+        "dialogsChatIconFg": "dialogsNameFg",
+        "dialogsDateFg": srgb_to_hex(fg_secondary),
+        "dialogsTextFg": srgb_to_hex(fg_secondary),
+        "dialogsTextFgService": srgb_to_hex(accent_bright),
+        "dialogsDraftFg": srgb_to_hex(danger),
+        "dialogsArchiveFg": srgb_to_hex(fg_muted),
+        "dialogsScamFg": "dialogsDraftFg",
+        "dialogsVerifiedIconBg": srgb_to_hex(accent_bright),
+        "dialogsVerifiedIconFg": srgb_to_hex(on_accent_bright),
+        "dialogsSendingIconFg": srgb_to_hex(fg_muted),
+        "dialogsSentIconFg": srgb_to_hex(accent_bright),
+        "dialogsUnreadBg": srgb_to_hex(accent_bright),
+        "dialogsUnreadBgMuted": srgb_to_hex(mix_srgb(bg_canvas, glass_tint, 0.16)),
+        "dialogsUnreadFg": srgb_to_hex(on_accent_bright),
+        "dialogsBgOver": hover_overlay,
+        "dialogsOnlineBadgeFg": srgb_to_hex(accent_bright),
+        "dialogsNameFgOver": "windowBoldFgOver",
+        "dialogsChatIconFgOver": "dialogsNameFgOver",
+        "dialogsDateFgOver": srgb_to_hex(mix_srgb(fg_secondary, fg_primary, 0.25)),
+        "dialogsTextFgOver": srgb_to_hex(mix_srgb(fg_secondary, fg_primary, 0.35)),
+        "dialogsTextFgServiceOver": srgb_to_hex(accent_bright),
+        "dialogsDraftFgOver": "dialogsDraftFg",
+        "dialogsArchiveFgOver": srgb_to_hex(fg_secondary),
+        "dialogsScamFgOver": "dialogsDraftFgOver",
+        "dialogsVerifiedIconBgOver": srgb_to_hex(accent_bright),
+        "dialogsVerifiedIconFgOver": "dialogsVerifiedIconFg",
+        "dialogsSendingIconFgOver": "dialogsSendingIconFg",
+        "dialogsSentIconFgOver": srgb_to_hex(accent_bright),
+        "dialogsUnreadBgOver": srgb_to_hex(accent_bright),
+        "dialogsUnreadBgMutedOver": srgb_to_hex(mix_srgb(bg_canvas, glass_tint, 0.22)),
+        "dialogsUnreadFgOver": "dialogsUnreadFg",
+        "dialogsBgActive": active_dialog_bg,
+        "dialogsNameFgActive": srgb_to_hex(fg_bold),
+        "dialogsChatIconFgActive": "dialogsNameFgActive",
+        "dialogsDateFgActive": srgb_to_hex(fg_primary),
+        "dialogsTextFgActive": srgb_to_hex(mix_srgb(fg_primary, fg_secondary, 0.2)),
+        "dialogsTextFgServiceActive": srgb_to_hex(accent_bright),
+        "dialogsDraftFgActive": srgb_to_hex(danger),
+        "dialogsScamFgActive": "dialogsDraftFgActive",
+        "dialogsVerifiedIconBgActive": srgb_to_hex(accent_bright),
+        "dialogsVerifiedIconFgActive": srgb_to_hex(on_accent_bright),
+        "dialogsSendingIconFgActive": srgb_to_hex(fg_secondary),
+        "dialogsSentIconFgActive": srgb_to_hex(accent_bright),
+        "dialogsUnreadBgActive": srgb_to_hex(accent_bright),
+        "dialogsUnreadBgMutedActive": srgb_to_hex(mix_srgb(bg_canvas, glass_tint, 0.24)),
+        "dialogsUnreadFgActive": srgb_to_hex(on_accent_bright),
+        "dialogsOnlineBadgeFgActive": srgb_to_hex(accent_bright),
+        "dialogsRippleBg": ripple_overlay,
+        "dialogsRippleBgActive": active_dialog_ripple,
+        "dialogsForwardBg": srgb_to_hex(accent_btn),
+        "dialogsForwardFg": srgb_to_hex(on_accent_btn),
+        "searchedBarBg": srgb_to_hex(bg_elevated),
+        "searchedBarFg": srgb_to_hex(fg_secondary),
+        "topBarBg": "windowBg",
+        "emojiPanBg": "windowBg",
+        "emojiPanCategories": "windowBg",
+        "emojiPanHeaderFg": srgb_to_hex(fg_secondary),
+        "emojiPanHeaderBg": srgb_to_hex(bg_canvas, 0xE6),
+        "stickerPanDeleteBg": "#000000cc",
+        "stickerPanDeleteFg": "#ffffff",
+        "stickerPreviewBg": "#000000b0",
+        "historyTextInFg": "windowFg",
+        "historyTextInFgSelected": "#ffffff",
+        "historyTextOutFg": srgb_to_hex(fg_bold),
+        "historyTextOutFgSelected": "#ffffff",
+        "historyLinkInFg": srgb_to_hex(accent_bright),
+        "historyLinkInFgSelected": "#ffffff",
+        "historyLinkOutFg": srgb_to_hex(mix_srgb(accent_bright, (1.0, 1.0, 1.0) if not is_light else (0.0, 0.0, 0.0), 0.15)),
+        "historyLinkOutFgSelected": "#ffffff",
+        "historyFileNameInFg": "historyTextInFg",
+        "historyFileNameInFgSelected": "#ffffff",
+        "historyFileNameOutFg": "historyTextOutFg",
+        "historyFileNameOutFgSelected": "#ffffff",
+        "historyOutIconFg": srgb_to_hex(accent_bright),
+        "historyOutIconFgSelected": "#ffffff",
+        "historyIconFgInverted": "#ffffffe5",
+        "historySendingOutIconFg": srgb_to_hex(fg_secondary),
+        "historySendingInIconFg": srgb_to_hex(fg_secondary),
+        "historySendingInvertedIconFg": "#ffffffc8",
+        "historyCallArrowInFg": srgb_to_hex(accent_bright),
+        "historyCallArrowInFgSelected": "#ffffff",
+        "historyCallArrowMissedInFg": "callArrowMissedFg",
+        "historyCallArrowMissedInFgSelected": "#ffffff",
+        "historyCallArrowOutFg": srgb_to_hex(accent_bright),
+        "historyCallArrowOutFgSelected": "#ffffff",
+        "historyUnreadBarBg": srgb_to_hex(bg_elevated, 0xD8),
+        "historyUnreadBarBorder": "#00000000",
+        "historyUnreadBarFg": srgb_to_hex(accent_bright),
+        "historyForwardChooseBg": "#00000055",
+        "historyForwardChooseFg": "#ffffff",
+        "historyPeer1NameFg": "#fb7179",
+        "historyPeer1NameFgSelected": "#ffffff",
+        "historyPeer1UserpicBg": "#ff845e",
+        "historyPeer2NameFg": "#85de85",
+        "historyPeer2NameFgSelected": "#ffffff",
+        "historyPeer2UserpicBg": "#9ad164",
+        "historyPeer3NameFg": "#f3bc5c",
+        "historyPeer3NameFgSelected": "#ffffff",
+        "historyPeer3UserpicBg": "#e5ca77",
+        "historyPeer4NameFg": srgb_to_hex(accent_bright),
+        "historyPeer4NameFgSelected": "#ffffff",
+        "historyPeer4UserpicBg": srgb_to_hex(accent_btn),
+        "historyPeer5NameFg": srgb_to_hex(accent_secondary),
+        "historyPeer5NameFgSelected": "#ffffff",
+        "historyPeer5UserpicBg": srgb_to_hex(mix_srgb(accent_secondary, bg_canvas, 0.3)),
+        "historyPeer6NameFg": "#ff6ea4",
+        "historyPeer6NameFgSelected": "#ffffff",
+        "historyPeer6UserpicBg": "#ff8aac",
+        "historyPeer7NameFg": srgb_to_hex(accent_tertiary),
+        "historyPeer7NameFgSelected": "#ffffff",
+        "historyPeer7UserpicBg": "#5bcbe3",
+        "historyPeer8NameFg": "#faa357",
+        "historyPeer8NameFgSelected": "#ffffff",
+        "historyPeer8UserpicBg": "#febb5b",
+        "historyPeerUserpicFg": "#ffffff",
+        "historyPeer1UserpicBg2": "#d45246",
+        "historyPeer2UserpicBg2": "#46ba43",
+        "historyPeer3UserpicBg2": "#e5ca77",
+        "historyPeer4UserpicBg2": srgb_to_hex(accent_btn_over),
+        "historyPeer5UserpicBg2": "#6c61df",
+        "historyPeer6UserpicBg2": "#d95574",
+        "historyPeer7UserpicBg2": "#359ad4",
+        "historyPeer8UserpicBg2": "#f68136",
+        "historyPeerSavedMessagesBg": "historyPeer4UserpicBg",
+        "historyPeerSavedMessagesBg2": "historyPeer4UserpicBg2",
+        "historyPeerArchiveUserpicBg": "dialogsUnreadBgMuted",
+        "historyScrollBarBg": scroll_bar,
+        "historyScrollBarBgOver": scroll_bar_over,
+        "historyScrollBg": "#00000000",
+        "historyScrollBgOver": "#00000000",
+        "msgInBg": srgb_to_hex(bg_bubble_in),
+        "msgInBgSelected": srgb_to_hex(bg_bubble_sel),
+        "msgOutBg": srgb_to_hex(bg_bubble_out),
+        "msgOutBgSelected": srgb_to_hex(bg_bubble_sel),
+        "msgSelectOverlay": srgb_to_hex(accent_bright, 0x45),
+        "msgStickerOverlay": srgb_to_hex(accent_bright, 0x68),
+        "msgInServiceFg": srgb_to_hex(accent_bright),
+        "msgInServiceFgSelected": "#ffffff",
+        "msgOutServiceFg": srgb_to_hex(accent_secondary),
+        "msgOutServiceFgSelected": "#ffffff",
+        "msgInShadow": "#00000000",
+        "msgInShadowSelected": "#00000000",
+        "msgOutShadow": "#00000000",
+        "msgOutShadowSelected": "#00000000",
+        "msgInDateFg": srgb_to_hex(fg_secondary),
+        "msgInDateFgSelected": "#ffffff",
+        "msgOutDateFg": srgb_to_hex(mix_srgb(fg_secondary, accent_bright, 0.25)),
+        "msgOutDateFgSelected": "#ffffff",
+        "msgServiceFg": srgb_to_hex(fg_primary),
+        "msgServiceBg": srgb_to_hex(bg_bubble_in, 0xB8),
+        "msgServiceBgSelected": srgb_to_hex(bg_bubble_sel),
+        "msgInReplyBarColor": srgb_to_hex(accent_bright),
+        "msgInReplyBarSelColor": "#ffffff",
+        "msgOutReplyBarColor": srgb_to_hex(accent_secondary),
+        "msgOutReplyBarSelColor": "#ffffff",
+        "msgImgReplyBarColor": "msgServiceFg",
+        "msgInMonoFg": srgb_to_hex(accent_secondary),
+        "msgOutMonoFg": srgb_to_hex(mix_srgb(accent_secondary, fg_bold, 0.25)),
+        "msgInMonoFgSelected": "#ffffff",
+        "msgOutMonoFgSelected": "#ffffff",
+        "msgDateImgFg": "#fffffff2",
+        "msgDateImgBg": "#00000060",
+        "msgDateImgBgOver": "#00000080",
+        "msgDateImgBgSelected": srgb_to_hex(bg_bubble_sel, 0xA8),
+        "msgFileThumbLinkInFg": "lightButtonFg",
+        "msgFileThumbLinkInFgSelected": "#ffffff",
+        "msgFileThumbLinkOutFg": "lightButtonFg",
+        "msgFileThumbLinkOutFgSelected": "#ffffff",
+        "msgFileInBg": srgb_to_hex(accent_btn),
+        "msgFileInBgOver": srgb_to_hex(accent_btn_over),
+        "msgFileInBgSelected": srgb_to_hex(accent_bright),
+        "msgFileOutBg": srgb_to_hex(accent_btn),
+        "msgFileOutBgOver": srgb_to_hex(accent_btn_over),
+        "msgFileOutBgSelected": srgb_to_hex(accent_bright),
+        "msgFile1Bg": srgb_to_hex(accent_btn),
+        "msgFile1BgDark": srgb_to_hex(accent_btn_over),
+        "msgFile1BgOver": srgb_to_hex(accent_btn_ripple),
+        "msgFile1BgSelected": "#ffffff",
+        "msgFile2Bg": "#3ea34a",
+        "msgFile2BgDark": "#298835",
+        "msgFile2BgOver": "#1b7725",
+        "msgFile2BgSelected": "#1b7725",
+        "msgFile3Bg": "#d6454c",
+        "msgFile3BgDark": "#bf333a",
+        "msgFile3BgOver": "#b2282f",
+        "msgFile3BgSelected": "#b2282f",
+        "msgFile4Bg": "#d99546",
+        "msgFile4BgDark": "#c17d39",
+        "msgFile4BgOver": "#ac6b29",
+        "msgFile4BgSelected": "#ac6b29",
+        "historyFileInIconFg": "#ffffff",
+        "historyFileInIconFgSelected": "#ffffff",
+        "historyFileInRadialFg": "#ffffff",
+        "historyFileInRadialFgSelected": "historyFileInIconFgSelected",
+        "historyFileOutIconFg": "#ffffff",
+        "historyFileOutIconFgSelected": "#ffffff",
+        "historyFileOutRadialFg": "#ffffff",
+        "historyFileOutRadialFgSelected": "historyFileOutIconFgSelected",
+        "historyFileThumbIconFg": "#efefef",
+        "historyFileThumbIconFgSelected": "#ffffff",
+        "historyFileThumbRadialFg": "historyFileThumbIconFg",
+        "historyFileThumbRadialFgSelected": "#ffffff",
+        "historyVideoMessageProgressFg": "historyFileThumbIconFg",
+        "msgWaveformInActive": srgb_to_hex(accent_bright),
+        "msgWaveformInActiveSelected": "#ffffff",
+        "msgWaveformInInactive": srgb_to_hex(fg_muted),
+        "msgWaveformInInactiveSelected": srgb_to_hex(mix_srgb(fg_primary, accent_bright, 0.3)),
+        "msgWaveformOutActive": srgb_to_hex(accent_bright),
+        "msgWaveformOutActiveSelected": "#ffffff",
+        "msgWaveformOutInactive": srgb_to_hex(mix_srgb(fg_muted, accent_bright, 0.25)),
+        "msgWaveformOutInactiveSelected": srgb_to_hex(mix_srgb(fg_primary, accent_bright, 0.3)),
+        "msgBotKbOverBgAdd": hover_overlay,
+        "msgBotKbIconFg": "msgServiceFg",
+        "msgBotKbRippleBg": ripple_overlay,
+        "mediaInFg": "msgInDateFg",
+        "mediaInFgSelected": "msgInDateFgSelected",
+        "mediaOutFg": "msgOutDateFg",
+        "mediaOutFgSelected": "msgOutDateFgSelected",
+        "youtubePlayIconBg": "#e83131c8",
+        "youtubePlayIconFg": "#ffffff",
+        "videoPlayIconBg": "#0000007f",
+        "videoPlayIconFg": "#ffffff",
+        "toastBg": srgb_to_hex(bg_elevated, 0xE6),
+        "toastFg": srgb_to_hex(fg_bold),
+        "reportSpamBg": srgb_to_hex(bg_elevated),
+        "reportSpamFg": "windowFg",
+        "historyToDownBg": srgb_to_hex(bg_elevated),
+        "historyToDownBgOver": srgb_to_hex(bg_hover),
+        "historyToDownBgRipple": srgb_to_hex(mix_srgb(bg_hover, glass_tint, 0.08)),
+        "historyToDownFg": srgb_to_hex(fg_primary),
+        "historyToDownFgOver": srgb_to_hex(accent_bright),
+        "historyToDownShadow": "#00000028",
+        "historyComposeAreaBg": "windowBg",
+        "historyComposeAreaFg": "historyTextInFg",
+        "historyComposeAreaFgService": "msgInDateFg",
+        "historyComposeIconFg": "menuIconFg",
+        "historyComposeIconFgOver": "menuIconFgOver",
+        "historySendIconFg": srgb_to_hex(accent_bright),
+        "historySendIconFgOver": srgb_to_hex(mix_srgb(accent_bright, (1.0, 1.0, 1.0), 0.15)),
+        "historyPinnedBg": "windowBg",
+        "historyReplyBg": "windowBg",
+        "historyReplyIconFg": srgb_to_hex(accent_bright),
+        "historyReplyCancelFg": "cancelIconFg",
+        "historyReplyCancelFgOver": "cancelIconFgOver",
+        "historyComposeButtonBg": "windowBg",
+        "historyComposeButtonBgOver": hover_overlay,
+        "historyComposeButtonBgRipple": ripple_overlay,
+        "overviewCheckBg": "#00000040",
+        "overviewCheckBgActive": "windowBgActive",
+        "overviewCheckFg": "#ffffff",
+        "overviewCheckFgActive": "windowFgActive",
+        "overviewCheckBorder": srgb_to_hex(fg_primary),
+        "overviewPhotoSelectOverlay": srgb_to_hex(accent_bright, 0x38),
+        "profileStatusFgOver": srgb_to_hex(fg_secondary),
+        "profileVerifiedCheckBg": "windowBgActive",
+        "profileVerifiedCheckFg": "windowFgActive",
+        "profileAdminStartFg": srgb_to_hex(accent_bright),
+        "profileAdminStarFgOver": "profileAdminStartFg",
+        "profileOtherAdminStarFg": "windowSubTextFg",
+        "profileOtherAdminStarFgOver": "profileStatusFgOver",
+        "notificationsBoxMonitorFg": "windowFg",
+        "notificationsBoxScreenBg": srgb_to_hex(bg_bubble_out),
+        "notificationSampleUserpicFg": "windowBgActive",
+        "notificationSampleCloseFg": srgb_to_hex(fg_secondary),
+        "notificationSampleTextFg": srgb_to_hex(fg_primary),
+        "notificationSampleNameFg": srgb_to_hex(fg_secondary),
+        "changePhoneSimcardFrom": "notificationSampleTextFg",
+        "changePhoneSimcardTo": "notificationSampleNameFg",
+        "mainMenuBg": "windowBg",
+        "mainMenuCoverBg": srgb_to_hex(bg_bubble_out),
+        "mainMenuCoverFg": srgb_to_hex(fg_bold),
+        "mainMenuCloudFg": srgb_to_hex(on_accent_btn),
+        "mainMenuCloudBg": srgb_to_hex(accent_btn),
+        "mediaPlayerBg": "windowBg",
+        "mediaPlayerActiveFg": "windowBgActive",
+        "mediaPlayerInactiveFg": "sliderBgInactive",
+        "mediaPlayerDisabledFg": srgb_to_hex(fg_muted),
+        "mediaviewFileBg": "windowBg",
+        "mediaviewFileNameFg": "windowFg",
+        "mediaviewFileSizeFg": "windowSubTextFg",
+        "mediaviewFileRedCornerFg": "#d55959",
+        "mediaviewFileYellowCornerFg": "#e8a659",
+        "mediaviewFileGreenCornerFg": "#49a957",
+        "mediaviewFileBlueCornerFg": "#599dcf",
+        "mediaviewFileExtFg": "#ffffff",
+        "mediaviewMenuBg": srgb_to_hex(bg_elevated),
+        "mediaviewMenuBgOver": srgb_to_hex(bg_hover),
+        "mediaviewMenuBgRipple": "menuBgRipple",
+        "mediaviewMenuFg": srgb_to_hex(fg_bold),
+        "mediaviewBg": mediaview_bg,
+        "mediaviewVideoBg": "imageBg",
+        "mediaviewControlBg": "#00000048",
+        "mediaviewControlFg": "#ffffff",
+        "mediaviewCaptionBg": "#00000078",
+        "mediaviewCaptionFg": "#ffffff",
+        "mediaviewTextLinkFg": srgb_to_hex(accent_bright),
+        "mediaviewSaveMsgBg": "toastBg",
+        "mediaviewSaveMsgFg": "toastFg",
+        "mediaviewPlaybackActive": srgb_to_hex(accent_bright),
+        "mediaviewPlaybackInactive": "#ffffff33",
+        "mediaviewPlaybackActiveOver": "#ffffff",
+        "mediaviewPlaybackInactiveOver": "#ffffff55",
+        "mediaviewPlaybackProgressFg": "#ffffffd8",
+        "mediaviewPlaybackIconFg": "#ffffffd8",
+        "mediaviewPlaybackIconFgOver": "#ffffff",
+        "mediaviewPlaybackIconRipple": "#ffffff14",
+        "mediaviewTransparentBg": "#ffffff",
+        "mediaviewTransparentFg": "#cccccc",
+        "mediaviewPipControlsFg": "#ffffffd9",
+        "mediaviewPipControlsFgOver": "#ffffff",
+        "mediaviewPipFade": "#00000095",
+        "mediaviewPipPlaybackActive": "#ffffffda",
+        "mediaviewPipPlaybackInactive": "#ffffff26",
+        "notificationBg": srgb_to_hex(bg_elevated),
+        "callBg": srgb_to_hex(bg_canvas, 0xF2),
+        "callBgOpaque": srgb_to_hex(bg_canvas),
+        "callBgButton": srgb_to_hex(bg_elevated, 0x88),
+        "callNameFg": srgb_to_hex(fg_bold),
+        "callFingerprintBg": "#00000066",
+        "callStatusFg": srgb_to_hex(fg_secondary),
+        "callIconFg": "#ffffff",
+        "callIconBg": "#ffffff1f",
+        "callIconBgActive": "#ffffffe5",
+        "callIconFgActive": "#222222",
+        "callIconActiveRipple": "#f1f1f1",
+        "callAnswerBg": srgb_to_hex(positive),
+        "callAnswerRipple": srgb_to_hex(mix_srgb(positive, (0.0, 0.0, 0.0), 0.15)),
+        "callAnswerBgOuter": srgb_to_hex(positive, 0x26),
+        "callHangupBg": srgb_to_hex(danger),
+        "callHangupRipple": srgb_to_hex(mix_srgb(danger, (0.0, 0.0, 0.0), 0.15)),
+        "callCancelBg": "#ffffff",
+        "callCancelFg": "#536271",
+        "callCancelRipple": "#435363",
+        "callMuteRipple": "#ffffff12",
+        "callBarBg": srgb_to_hex(bg_bubble_out),
+        "callBarMuteRipple": srgb_to_hex(accent_btn),
+        "callBarBgMuted": srgb_to_hex(bg_elevated),
+        "callBarUnmuteRipple": srgb_to_hex(bg_hover),
+        "callBarFg": srgb_to_hex(fg_bold),
+        "importantTooltipBg": "toastBg",
+        "importantTooltipFg": "toastFg",
+        "importantTooltipFgLink": srgb_to_hex(accent_bright),
+        "botKbBg": srgb_to_hex(bg_bubble_in),
+        "botKbDownBg": srgb_to_hex(bg_hover),
+        "botKbColor": srgb_to_hex(fg_bold),
+        "emojiIconFg": srgb_to_hex(fg_muted),
+        "emojiIconFgActive": srgb_to_hex(accent_bright),
+        "sideBarBg": "windowBg",
+        "sideBarBgActive": pill_active,
+        "sideBarBgRipple": ripple_overlay,
+        "sideBarTextFg": srgb_to_hex(fg_secondary),
+        "sideBarTextFgActive": srgb_to_hex(accent_bright),
+        "sideBarIconFg": srgb_to_hex(fg_secondary),
+        "sideBarIconFgActive": srgb_to_hex(accent_bright),
+        "sideBarBadgeBg": srgb_to_hex(accent_bright),
+        "sideBarBadgeBgMuted": srgb_to_hex(fg_muted),
+        "sideBarBadgeFg": srgb_to_hex(on_accent_bright),
+        "statisticsChartInactive": srgb_to_hex(fg_muted, 0xB8),
+        "statisticsChartActive": srgb_to_hex(accent_bright, 0xD8),
+        "paymentsTipActive": srgb_to_hex(positive),
+        "mapPointDrop": srgb_to_hex(danger),
+        "mapPointDot": "#ffffff",
+        "outdatedFg": "#ffffff",
+        "outdateSoonBg": srgb_to_hex(warning),
+        "outdatedBg": srgb_to_hex(danger),
+        "spellUnderline": srgb_to_hex(danger, 0x88),
+        "songCoverOverlayFg": "#00000066",
+        "photoEditorBg": "boxTitleAdditionalFg",
+        "photoEditorItemBaseHandleFg": srgb_to_hex(accent_bright),
+        "groupCallBg": srgb_to_hex(bg_canvas),
+        "groupCallActiveFg": srgb_to_hex(accent_bright),
+        "groupCallMembersBg": srgb_to_hex(bg_elevated),
+        "groupCallMembersBgOver": srgb_to_hex(bg_hover),
+        "groupCallMembersBgRipple": srgb_to_hex(mix_srgb(bg_hover, glass_tint, 0.08)),
+        "groupCallMembersFg": srgb_to_hex(fg_bold),
+        "groupCallMemberActiveIcon": srgb_to_hex(positive),
+        "groupCallMemberActiveStatus": srgb_to_hex(positive),
+        "groupCallMemberInactiveIcon": srgb_to_hex(fg_muted),
+        "groupCallMemberInactiveStatus": srgb_to_hex(accent_bright),
+        "groupCallMemberMutedIcon": srgb_to_hex(danger),
+        "groupCallMemberNotJoinedStatus": srgb_to_hex(fg_muted),
+        "groupCallIconFg": srgb_to_hex(fg_bold),
+        "groupCallLive1": srgb_to_hex(positive),
+        "groupCallLive2": srgb_to_hex(accent_tertiary),
+        "groupCallMuted1": srgb_to_hex(accent_btn),
+        "groupCallMuted2": srgb_to_hex(accent_bright),
+        "groupCallForceMutedBar1": srgb_to_hex(accent_secondary),
+        "groupCallForceMutedBar2": srgb_to_hex(accent_bright),
+        "groupCallForceMutedBar3": srgb_to_hex(accent_tertiary),
+        "groupCallForceMuted1": srgb_to_hex(accent_bright),
+        "groupCallForceMuted2": srgb_to_hex(accent_secondary),
+        "groupCallForceMuted3": srgb_to_hex(danger),
+        "groupCallMenuBg": srgb_to_hex(bg_elevated),
+        "groupCallMenuBgOver": srgb_to_hex(bg_hover),
+        "groupCallMenuBgRipple": srgb_to_hex(mix_srgb(bg_hover, glass_tint, 0.08)),
+        "groupCallLeaveBg": srgb_to_hex(danger, 0x7F),
+        "groupCallLeaveBgRipple": srgb_to_hex(danger, 0x9E),
+        "groupCallVideoTextFg": "#ffffffe0",
+        "groupCallVideoSubTextFg": "#ffffffc0",
+        "walletTitleBg": srgb_to_hex(bg_canvas),
+        "walletTitleBgActive": "walletTitleBg",
+        "walletTitleButtonBg": "walletTitleBg",
+        "walletTitleButtonFg": srgb_to_hex(fg_muted),
+        "walletTitleButtonBgOver": srgb_to_hex(bg_hover),
+        "walletTitleButtonFgOver": srgb_to_hex(fg_primary),
+        "walletTitleButtonBgActive": "walletTitleButtonBg",
+        "walletTitleButtonFgActive": "walletTitleButtonFg",
+        "walletTitleButtonBgActiveOver": "walletTitleButtonBgOver",
+        "walletTitleButtonFgActiveOver": "walletTitleButtonFgOver",
+        "walletTitleButtonCloseBg": "walletTitleButtonBg",
+        "walletTitleButtonCloseFg": "walletTitleButtonFg",
+        "walletTitleButtonCloseBgOver": "titleButtonCloseBgOver",
+        "walletTitleButtonCloseFgOver": "titleButtonCloseFgOver",
+        "walletTitleButtonCloseBgActive": "walletTitleButtonCloseBg",
+        "walletTitleButtonCloseFgActive": "walletTitleButtonCloseFg",
+        "walletTitleButtonCloseBgActiveOver": "walletTitleButtonCloseBgOver",
+        "walletTitleButtonCloseFgActiveOver": "walletTitleButtonCloseFgOver",
+        "walletTopBg": srgb_to_hex(bg_elevated),
+        "walletBalanceFg": srgb_to_hex(fg_bold),
+        "walletSubBalanceFg": srgb_to_hex(fg_primary),
+        "walletTopLabelFg": srgb_to_hex(fg_secondary),
+        "walletTopIconFg": "walletTopLabelFg",
+        "walletTopIconRipple": ripple_overlay,
+    }
+    return palette, bg_canvas, is_light
+
+
+def format_tdesktop_theme(palette: dict[str, str]) -> str:
+    header = "// Colorshell Seamless Frosted Glass Theme (auto-generated)\n"
+    body = "\n".join(f"{k}: {v};" for k, v in palette.items())
+    return header + body + "\n"
+
+
+def is_ayugram_running() -> bool:
+    try:
+        res = subprocess.run(["pgrep", "-x", "AyuGram"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def apply_in_ayugram(theme_zip: Path) -> None:
+    """Ask running AyuGram instance to preview/apply the updated theme file."""
+    if not is_ayugram_running():
+        return
+    try:
+        subprocess.Popen(
+            ["AyuGram", str(theme_zip)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except Exception:
+        pass
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Sync AyuGram frosted-glass theme with colorshell.")
+    parser.add_argument("--apply", action="store_true", help="Open theme in running AyuGram when updated")
+    parser.add_argument("--force", action="store_true", help="Rebuild theme even if signature is unchanged")
+    parser.add_argument("--quiet", action="store_true", help="Suppress non-error output")
+    args = parser.parse_args()
+
+    cfg = load_colorshell_config()
+    wal = load_wal_data()
+    if not wal and str(cfg.get("color", {}).get("engine", "pywal16")).lower() != "static":
+        return 0
+
+    palette, bg_canvas, is_light = compute_tokens(cfg, wal)
+    theme_text = format_tdesktop_theme(palette)
+    bg_png = make_1x1_png(bg_canvas)
+    signature = hashlib.sha256((theme_text + str(is_light)).encode("utf-8")).hexdigest()
+
+    already_current = (
+        not args.force
+        and STATE_FILE.is_file()
+        and THEME_ZIP_PATH.is_file()
+        and STATE_FILE.read_text(encoding="utf-8").strip() == signature
+    )
+    if already_current:
+        if args.apply and args.force:
+            apply_in_ayugram(THEME_ZIP_PATH)
+        return 0
+
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    THEME_TEXT_PATH.write_text(theme_text, encoding="utf-8")
+    BG_PNG_PATH.write_bytes(bg_png)
+
+    tmp_zip = OUT_DIR / ".colorshell-glass.tdesktop-theme.tmp"
+    with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("colors.tdesktop-theme", theme_text)
+        zf.writestr("background.png", bg_png)
+    tmp_zip.replace(THEME_ZIP_PATH)
+
+    if AYUGRAM_SHARE_THEME.parent.exists():
+        shutil.copy2(THEME_ZIP_PATH, AYUGRAM_SHARE_THEME)
+
+    STATE_FILE.write_text(signature + "\n", encoding="utf-8")
+
+    if not args.quiet:
+        print(f"Generated {THEME_ZIP_PATH} (windowBg={palette['windowBg']}, accent={palette['windowBgActive']})")
+
+    if args.apply:
+        apply_in_ayugram(THEME_ZIP_PATH)
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

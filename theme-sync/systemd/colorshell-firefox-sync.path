@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch colorshell palette changes for Firefox theme sync
+
+[Path]
+PathChanged=%h/.cache/colorshell/colorends/pywal16/colors.json
+PathChanged=%h/.cache/colorshell/wallpapers/MAIN
+PathChanged=%h/.config/colorshell/config.json
+
+[Install]
+WantedBy=default.target

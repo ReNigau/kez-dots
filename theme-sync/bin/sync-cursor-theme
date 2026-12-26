@@ -1,0 +1,338 @@
+#!/usr/bin/env python3
+"""
+Colorshell Dynamic Cursor Sync
+Generates both Hyprcursor (vector SVG) and Xcursor (multi-size PNG) themes
+from Bibata Modern SVG sources, synced to the current pywal16/colorshell palette.
+"""
+
+import argparse
+import colorsys
+import concurrent.futures
+import glob
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+
+from PIL import Image
+
+HOME = Path.home()
+SRC_DIR = HOME / ".local/share/colorshell/cursor-src"
+SVG_DIR = SRC_DIR / "svg/modern"
+CONFIG_TOML = SRC_DIR / "configs/normal/x.build.toml"
+ICONS_DIR = HOME / ".local/share/icons"
+LEGACY_ICONS_DIR = HOME / ".icons"
+THEME_NAME = "Colorshell-Dynamic"
+THEME_DIR = ICONS_DIR / THEME_NAME
+CACHE_KEY_FILE = THEME_DIR / ".colorshell-sync-key"
+WAL_CACHE_PATHS = [
+    HOME / ".cache/colorshell/colorends/pywal16/colors.json",
+    HOME / ".cache/wal/colors.json",
+]
+
+XCURSOR_SIZES = [24, 32, 48]
+CANVAS_SIZE = 256.0
+OUTLINE_HEX = "#0E1118"
+
+
+def parse_hex(h: str) -> tuple[float, float, float] | None:
+    s = h.strip().lstrip("#")
+    if len(s) != 6:
+        return None
+    try:
+        return tuple(int(s[i : i + 2], 16) / 255.0 for i in (0, 2, 4))  # type: ignore[return-value]
+    except ValueError:
+        return None
+
+
+def to_hex(rgb: tuple[float, float, float]) -> str:
+    return "#{:02X}{:02X}{:02X}".format(
+        *(max(0, min(255, round(c * 255))) for c in rgb)
+    )
+
+
+def tune_cursor_color(hex_color: str, min_l: float = 0.64, max_l: float = 0.78, min_s: float = 0.45) -> str:
+    rgb = parse_hex(hex_color)
+    if not rgb:
+        return "#7AA2F7"
+    r, g, b = rgb
+    h, l, s = colorsys.rgb_to_hls(r, g, b)
+    if s > 0.08:
+        s = max(min_s, min(0.92, s * 1.15))
+    l = max(min_l, min(max_l, l))
+    return to_hex(colorsys.hls_to_rgb(h, l, s))
+
+
+def read_wal_palette() -> tuple[str, str]:
+    for p in WAL_CACHE_PATHS:
+        if p.exists():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                colors = data.get("colors", {})
+                primary = colors.get("color4") or colors.get("color2") or colors.get("color6") or "#7AA2F7"
+                secondary = colors.get("color5") or colors.get("color3") or colors.get("color1") or primary
+                return tune_cursor_color(primary, 0.66, 0.78, 0.48), tune_cursor_color(secondary, 0.56, 0.72, 0.45)
+            except Exception:
+                continue
+    return "#7AA2F7", "#BB9AF7"
+
+
+def recolor_svg(svg_text: str, body_hex: str, outline_hex: str, accent_hex: str) -> str:
+    # Replace Bibata color keys case-insensitively
+    svg_text = re.sub(r"#00[fF]{2}00", body_hex, svg_text)
+    svg_text = re.sub(r"#0000[fF]{2}", outline_hex, svg_text)
+    svg_text = re.sub(r"#([fF][eE]|[fF]{2})0000", accent_hex, svg_text)
+    return svg_text
+
+
+def render_svg_to_png(svg_path: Path, png_path: Path, size: int) -> None:
+    subprocess.run(
+        ["rsvg-convert", "-w", str(size), "-h", str(size), "-o", str(png_path), str(svg_path)],
+        check=True,
+    )
+
+
+def image_to_premultiplied_bgra(png_path: Path) -> tuple[int, int, bytes]:
+    with Image.open(png_path) as im:
+        rgba = im.convert("RGBA")
+        w, h = rgba.size
+        raw = rgba.tobytes()
+    out = bytearray(len(raw))
+    for i in range(0, len(raw), 4):
+        r, g, b, a = raw[i], raw[i + 1], raw[i + 2], raw[i + 3]
+        if a == 255:
+            out[i], out[i + 1], out[i + 2], out[i + 3] = b, g, r, a
+        elif a == 0:
+            out[i] = out[i + 1] = out[i + 2] = out[i + 3] = 0
+        else:
+            out[i] = (b * a + 127) // 255
+            out[i + 1] = (g * a + 127) // 255
+            out[i + 2] = (r * a + 127) // 255
+            out[i + 3] = a
+    return w, h, bytes(out)
+
+
+def write_xcursor_file(out_path: Path, frames: list[tuple[int, int, int, int, int, bytes]]) -> None:
+    """frames: list of (nominal_size, xhot, yhot, delay_ms, width, height_ignored_or_tuple, bgra_bytes)"""
+    ntoc = len(frames)
+    header_size = 16
+    toc_size = ntoc * 12
+    offset = header_size + toc_size
+
+    toc_entries = []
+    chunks = []
+    for nominal_size, xhot, yhot, delay_ms, w, h, bgra in frames:
+        toc_entries.append(struct.pack("<III", 0xFFFD0002, nominal_size, offset))
+        chunk_hdr = struct.pack("<IIIIIIIII", 36, 0xFFFD0002, nominal_size, 1, w, h, xhot, yhot, delay_ms)
+        chunk = chunk_hdr + bgra
+        chunks.append(chunk)
+        offset += len(chunk)
+
+    with open(out_path, "wb") as f:
+        f.write(struct.pack("<4sIII", b"Xcur", header_size, 0x10000, ntoc))
+        for t in toc_entries:
+            f.write(t)
+        for c in chunks:
+            f.write(c)
+
+
+def build_theme(body_hex: str, accent_hex: str) -> None:
+    if not SVG_DIR.exists() or not CONFIG_TOML.exists():
+        raise FileNotFoundError(f"Missing Bibata cursor sources at {SRC_DIR}")
+
+    cfg = tomllib.loads(CONFIG_TOML.read_text(encoding="utf-8"))
+    cursors_cfg = cfg["cursors"]
+    fallback = cursors_cfg.get("fallback_settings", {})
+    default_xhot = float(fallback.get("x_hotspot", 128))
+    default_yhot = float(fallback.get("y_hotspot", 128))
+    default_delay = int(fallback.get("x11_delay", 40))
+
+    with tempfile.TemporaryDirectory(prefix="clsh-cursor-") as tmp:
+        tmp_path = Path(tmp)
+        hc_src = tmp_path / "hc_src"
+        hc_cursors = hc_src / "hyprcursors"
+        hc_cursors.mkdir(parents=True)
+        png_cache = tmp_path / "png"
+        png_cache.mkdir(parents=True)
+        staging_theme = tmp_path / "theme_out"
+        staging_xcursors = staging_theme / "cursors"
+        staging_xcursors.mkdir(parents=True)
+
+        (hc_src / "manifest.hl").write_text(
+            f"name = {THEME_NAME}\n"
+            "description = Dynamic Bibata Modern cursor synced with colorshell\n"
+            "version = 1.0\n"
+            "cursors_directory = hyprcursors\n",
+            encoding="utf-8",
+        )
+
+        render_jobs: list[tuple[Path, Path, int]] = []
+        cursor_defs: list[tuple[str, float, float, int, list[Path], list[str]]] = []
+
+        for key, entry in cursors_cfg.items():
+            if key == "fallback_settings" or not isinstance(entry, dict):
+                continue
+
+            x11_name = entry.get("x11_name", key)
+            xhot = float(entry.get("x_hotspot", default_xhot))
+            yhot = float(entry.get("y_hotspot", default_yhot))
+            delay = int(entry.get("x11_delay", default_delay))
+            symlinks = list(entry.get("x11_symlinks", []))
+            png_pattern = entry.get("png", f"{x11_name}.png")
+
+            svg_frames: list[Path] = []
+            if "*" in png_pattern:
+                stem = png_pattern.split("-")[0]
+                anim_dir = SVG_DIR / stem
+                if anim_dir.is_dir():
+                    svg_frames = sorted(anim_dir.glob("*.svg"))
+            else:
+                stem = Path(png_pattern).stem
+                candidate = SVG_DIR / f"{stem}.svg"
+                if candidate.exists():
+                    svg_frames = [candidate]
+
+            if not svg_frames:
+                continue
+
+            # Create Hyprcursor shape directory + recolored SVGs + meta.hl
+            shape_dir = hc_cursors / x11_name
+            shape_dir.mkdir(parents=True, exist_ok=True)
+            recolored_frames: list[Path] = []
+            meta_lines = [
+                "resize_algorithm = none",
+                f"hotspot_x = {xhot / CANVAS_SIZE:.4f}",
+                f"hotspot_y = {yhot / CANVAS_SIZE:.4f}",
+            ]
+            for ov in symlinks:
+                meta_lines.append(f"define_override = {ov}")
+
+            for src_svg in svg_frames:
+                real_svg = src_svg.resolve()
+                recolored = recolor_svg(
+                    real_svg.read_text(encoding="utf-8"),
+                    body_hex,
+                    OUTLINE_HEX,
+                    accent_hex,
+                )
+                out_svg = shape_dir / src_svg.name
+                out_svg.write_text(recolored, encoding="utf-8")
+                recolored_frames.append(out_svg)
+
+                if len(svg_frames) > 1:
+                    meta_lines.append(f"define_size = 0, {src_svg.name}, {delay}")
+                else:
+                    meta_lines.append(f"define_size = 0, {src_svg.name}")
+
+                for sz in XCURSOR_SIZES:
+                    out_png = png_cache / f"{x11_name}__{src_svg.stem}__{sz}.png"
+                    render_jobs.append((out_svg, out_png, sz))
+
+            (shape_dir / "meta.hl").write_text("\n".join(meta_lines) + "\n", encoding="utf-8")
+            cursor_defs.append((x11_name, xhot, yhot, delay, recolored_frames, symlinks))
+
+        # Render all PNGs in parallel for Xcursor
+        with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
+            futs = [pool.submit(render_svg_to_png, s, p, sz) for s, p, sz in render_jobs]
+            for fut in futs:
+                fut.result()
+
+        # Write Xcursor binaries + symlinks
+        for x11_name, xhot, yhot, delay, frames, symlinks in cursor_defs:
+            xc_frames = []
+            for sz in XCURSOR_SIZES:
+                scaled_x = max(0, min(sz - 1, round(xhot * sz / CANVAS_SIZE)))
+                scaled_y = max(0, min(sz - 1, round(yhot * sz / CANVAS_SIZE)))
+                for src_svg in frames:
+                    png_path = png_cache / f"{x11_name}__{src_svg.stem}__{sz}.png"
+                    w, h, bgra = image_to_premultiplied_bgra(png_path)
+                    xc_frames.append((sz, scaled_x, scaled_y, delay if len(frames) > 1 else 0, w, h, bgra))
+
+            write_xcursor_file(staging_xcursors / x11_name, xc_frames)
+            for link_name in symlinks:
+                link_path = staging_xcursors / link_name
+                if not link_path.exists():
+                    link_path.symlink_to(x11_name)
+
+        # Build Hyprcursor .hlc archive
+        hc_out = tmp_path / "hc_out"
+        hc_out.mkdir(parents=True)
+        subprocess.run(
+            ["hyprcursor-util", "--create", str(hc_src), "-o", str(hc_out)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+        built_hc = hc_out / f"theme_{THEME_NAME}"
+        shutil.copytree(built_hc / "hyprcursors", staging_theme / "hyprcursors")
+        shutil.copy2(built_hc / "manifest.hl", staging_theme / "manifest.hl")
+
+        (staging_theme / "index.theme").write_text(
+            "[Icon Theme]\n"
+            f"Name={THEME_NAME}\n"
+            "Comment=Bibata Modern cursor synced with colorshell wallpaper colors\n"
+            "Inherits=breeze_cursors,Adwaita\n",
+            encoding="utf-8",
+        )
+        (staging_theme / ".colorshell-sync-key").write_text(f"{body_hex}:{accent_hex}\n", encoding="utf-8")
+
+        ICONS_DIR.mkdir(parents=True, exist_ok=True)
+        backup_dir = ICONS_DIR / f".{THEME_NAME}.old"
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir)
+        if THEME_DIR.exists():
+            THEME_DIR.rename(backup_dir)
+        shutil.copytree(staging_theme, THEME_DIR, symlinks=True)
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir)
+
+        LEGACY_ICONS_DIR.mkdir(parents=True, exist_ok=True)
+        legacy_link = LEGACY_ICONS_DIR / THEME_NAME
+        if legacy_link.is_symlink() or legacy_link.exists():
+            if legacy_link.is_dir() and not legacy_link.is_symlink():
+                shutil.rmtree(legacy_link)
+            else:
+                legacy_link.unlink()
+        legacy_link.symlink_to(THEME_DIR)
+
+
+def apply_cursor_live() -> None:
+    # Toggle to default first so Hyprland reloads updated .hlc files from disk
+    subprocess.run(["hyprctl", "setcursor", "default", "24"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["hyprctl", "setcursor", THEME_NAME, "24"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["gsettings", "set", "org.gnome.desktop.interface", "cursor-theme", THEME_NAME], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["gsettings", "set", "org.gnome.desktop.interface", "cursor-size", "24"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--accent", help="Primary hex color")
+    parser.add_argument("--secondary", help="Secondary hex color")
+    parser.add_argument("--force", action="store_true", help="Force rebuild even if colors unchanged")
+    args = parser.parse_args()
+
+    body_hex, accent_hex = read_wal_palette()
+    if args.accent:
+        body_hex = tune_cursor_color(args.accent, 0.66, 0.78, 0.48)
+    if args.secondary:
+        accent_hex = tune_cursor_color(args.secondary, 0.56, 0.72, 0.45)
+
+    key = f"{body_hex}:{accent_hex}"
+    if not args.force and CACHE_KEY_FILE.exists():
+        if CACHE_KEY_FILE.read_text(encoding="utf-8").strip() == key:
+            apply_cursor_live()
+            return 0
+
+    build_theme(body_hex, accent_hex)
+    apply_cursor_live()
+    print(f"Synced cursor {THEME_NAME} with body={body_hex} accent={accent_hex}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

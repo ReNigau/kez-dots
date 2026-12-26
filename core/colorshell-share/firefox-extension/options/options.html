@@ -1,0 +1,411 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Colorshell Glass Sync — Настройки кастомизации</title>
+  <link rel="stylesheet" href="options.css" />
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar glass">
+      <div class="brand">
+        <div class="brand-badge"></div>
+        <div>
+          <h1>Colorshell Glass</h1>
+          <p id="bridge-status" class="muted">Подключение...</p>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <a href="#sec-sync" class="nav-link active">1. Colorshell & Палитра</a>
+        <a href="#sec-glass" class="nav-link">2. Размытие & Стекло</a>
+        <a href="#sec-tabs" class="nav-link">3. Все вкладки & Сайты</a>
+        <a href="#sec-newtab" class="nav-link">4. Новая вкладка</a>
+        <a href="#sec-advanced" class="nav-link">5. Исключения & CSS</a>
+      </nav>
+
+      <div class="preview-card">
+        <div class="preview-title">Живой предпросмотр</div>
+        <div id="live-preview" class="live-preview">
+          <div class="pv-header">
+            <span class="pv-dot"></span>
+            <span>Карточка сайта</span>
+          </div>
+          <p class="pv-text">Текст и <a href="#" onclick="return false;">ссылка Colorshell</a> с живым размытием и скруглением.</p>
+          <div class="pv-actions">
+            <button type="button" class="pv-btn">Кнопка</button>
+            <input type="text" class="pv-input" value="Поле ввода" readonly />
+          </div>
+        </div>
+      </div>
+
+      <div class="sidebar-footer">
+        <button id="btn-sync-now" class="btn primary full" type="button">Синхронизировать сейчас</button>
+        <div class="btn-row">
+          <button id="btn-export" class="btn" type="button">Экспорт</button>
+          <button id="btn-import" class="btn" type="button">Импорт</button>
+          <button id="btn-reset" class="btn danger" type="button">Сброс</button>
+        </div>
+        <input id="file-import" type="file" accept=".json" hidden />
+        <div id="save-toast" class="save-toast">Сохранено</div>
+      </div>
+    </aside>
+
+    <main class="content">
+      <div class="top-banner glass">
+        <div>
+          <h2>Настройки кастомизации (32 параметра)</h2>
+          <p class="muted">Любые изменения применяются мгновенно ко всем открытым вкладкам, новой вкладке и теме окна Firefox.</p>
+        </div>
+        <div class="preset-pills">
+          <button class="pill" data-preset="colorshell">Colorshell Live</button>
+          <button class="pill" data-preset="cyberpunk">Cyberpunk</button>
+          <button class="pill" data-preset="nordicGlass">Nordic Glass</button>
+          <button class="pill" data-preset="frostLight">Frost Light</button>
+        </div>
+      </div>
+
+      <!-- SECTION 1 -->
+      <section id="sec-sync" class="card glass">
+        <h3>1. Синхронизация с Colorshell и движок палитры</h3>
+        <div class="grid">
+          <label class="field switch">
+            <div>
+              <strong>#1 Автосинхронизация с Colorshell</strong>
+              <span>Получать палитру и обои из ~/.cache/colorshell в реальном времени</span>
+            </div>
+            <input type="checkbox" data-key="syncEnabled" />
+          </label>
+
+          <label class="field switch">
+            <div>
+              <strong>#2 Окрашивать интерфейс Firefox</strong>
+              <span>Применять цвета Colorshell к вкладкам, панели, адресной строке и меню</span>
+            </div>
+            <input type="checkbox" data-key="syncBrowserChrome" />
+          </label>
+
+          <label class="field switch">
+            <div>
+              <strong>#3 Изменять все открытые вкладки</strong>
+              <span>Автоматически стилизовать все веб-сайты в цветах Colorshell</span>
+            </div>
+            <input type="checkbox" data-key="syncWebPages" />
+          </label>
+
+          <label class="field">
+            <div>
+              <strong>#4 Режим цветовой схемы</strong>
+              <span>Автоматически из Colorshell или принудительно тёмная / светлая</span>
+            </div>
+            <select data-key="colorSchemeMode">
+              <option value="auto">Авто (из Colorshell)</option>
+              <option value="dark">Всегда тёмная</option>
+              <option value="light">Всегда светлая</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <div>
+              <strong>#5 Источник акцентного цвета</strong>
+              <span>Какой токен Colorshell использовать как главный акцент</span>
+            </div>
+            <select data-key="accentSource">
+              <option value="primary">Primary (основной M3/pywal)</option>
+              <option value="secondary">Secondary (вторичный)</option>
+              <option value="tertiary">Tertiary (третичный)</option>
+              <option value="custom">Свой цвет вручную</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <div>
+              <strong>#6 Свой акцентный цвет</strong>
+              <span>Используется при выборе «Свой цвет вручную»</span>
+            </div>
+            <input type="color" data-key="customAccentColor" />
+          </label>
+
+          <label class="field range">
+            <div class="range-head">
+              <strong>#7 Насыщенность акцента (Vibrancy)</strong>
+              <span class="val" data-val-for="accentVibrancy">1.00x</span>
+            </div>
+            <input type="range" data-key="accentVibrancy" min="0.50" max="1.60" step="0.05" />
+          </label>
+
+          <label class="field range">
+            <div class="range-head">
+              <strong>#8 Прозрачность рамки и тулбара Firefox</strong>
+              <span class="val" data-val-for="chromeVibrancy">78%</span>
+            </div>
+            <input type="range" data-key="chromeVibrancy" min="0.35" max="1.00" step="0.02" data-percent="1" />
+          </label>
+        </div>
+      </section>
+
+      <!-- SECTION 2 -->
+      <section id="sec-glass" class="card glass">
+        <h3>2. Размытие (Blur), стекло и геометрия</h3>
+        <div class="grid">
+          <label class="field">
+            <div>
+              <strong>#9 Стратегия стилизации вкладок</strong>
+              <span>Глубина перекраски сайтов под Colorshell</span>
+            </div>
+            <select data-key="pageThemeMode">
+              <option value="adaptive-glass">Adaptive Glass (баланс + стекло)</option>
+              <option value="deep-tint">Deep Tint (глубокое тонирование)</option>
+              <option value="subtle-accent">Subtle Accent (только акценты)</option>
+              <option value="oled-pure">OLED Pure (глубокий чёрный)</option>
+            </select>
+          </label>
+
+          <label class="field range">
+            <div class="range-head">
+              <strong>#10 Сила тонирования палитры</strong>
+              <span class="val" data-val-for="tintStrength">82%</span>
+            </div>
+            <input type="range" data-key="tintStrength" min="0" max="100" step="2" data-suffix="%" />
+          </label>
+
+          <label class="field range">
+            <div class="range-head">
+              <strong>#11 Непрозрачность стеклянных панелей</strong>
+              <span class="val" data-val-for="surfaceOpacity">86%</span>
+            </div>
+            <input type="range" data-key="surfaceOpacity" min="0.40" max="1.00" step="0.02" data-percent="1" />
+          </label>
+
+          <label class="field range">
+            <div class="range-head">
+              <strong>#12 Радиус размытия (backdrop-filter blur)</strong>
+              <span class="val" data-val-for="glassBlurPx">18px</span>
+            </div>
+            <input type="range" data-key="glassBlurPx" min="0" max="40" step="1" data-suffix="px" />
+          </label>
+
+          <label class="field range">
+            <div class="range-head">
+              <strong>#13 Скругление углов (Border Radius)</strong>
+              <span class="val" data-val-for="borderRadiusPx">12px</span>
+            </div>
+            <input type="range" data-key="borderRadiusPx" min="0" max="28" step="1" data-suffix="px" />
+          </label>
+
+          <label class="field">
+            <div>
+              <strong>#14 Стиль стеклянных границ</strong>
+              <span>Оформление рамок карточек, модалок и полей</span>
+            </div>
+            <select data-key="borderStyle">
+              <option value="hairline">Тонкий стеклянный контур</option>
+              <option value="glow">Мягкое акцентное свечение</option>
+              <option value="accent">Выраженная акцентная рамка</option>
+              <option value="none">Без рамок</option>
+            </select>
+          </label>
+        </div>
+      </section>
+
+      <!-- SECTION 3 -->
+      <section id="sec-tabs" class="card glass">
+        <h3>3. Детальная кастомизация веб-страниц</h3>
+        <div class="grid">
+          <label class="field range">
+            <div class="range-head">
+              <strong>#15 Усиление контрастности текста</strong>
+              <span class="val" data-val-for="textContrastBoost">1.00x</span>
+            </div>
+            <input type="range" data-key="textContrastBoost" min="0.85" max="1.30" step="0.05" />
+          </label>
+
+          <label class="field switch">
+            <div>
+              <strong>#16 Защита медиа (img, video, canvas)</strong>
+              <span>Не искажать фотографии, видео и графики на сайтах</span>
+            </div>
+            <input type="checkbox" data-key="recolorMediaSafe" />
+          </label>
+
+          <label class="field switch">
+            <div>
+              <strong>#17 Кастомный скроллбар Colorshell</strong>
+              <span>Тонкая полоса прокрутки в цветах текущей темы</span>
+            </div>
+            <input type="checkbox" data-key="customScrollbar" />
+          </label>
+
+          <label class="field switch">
+            <div>
+              <strong>#18 Цвет выделения текста (::selection)</strong>
+              <span>Акцентный фон при выделении текста мышкой</span>
+            </div>
+            <input type="checkbox" data-key="selectionHighlight" />
+          </label>
+
+          <label class="field">
+            <div>
+              <strong>#19 Стиль ссылок на сайтах</strong>
+              <span>Внешний вид и эффект наведения для гиперссылок</span>
+            </div>
+            <select data-key="linkStyle">
+              <option value="accent">Акцентный цвет Colorshell</option>
+              <option value="glow-hover">Неоновое свечение при наведении</option>
+              <option value="underline">Акцентное подчёркивание</option>
+              <option value="subtle">Спокойный приглушённый</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <div>
+              <strong>#20 Стиль кнопок на сайтах</strong>
+              <span>Единый вид кнопок на веб-страницах</span>
+            </div>
+            <select data-key="buttonStyle">
+              <option value="pill-accent">Акцентные кнопки</option>
+              <option value="glass-outline">Стеклянные с контуром</option>
+              <option value="flat-tinted">Мягкая тонировка</option>
+              <option value="site-default">Оставить стили сайтов</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <div>
+              <strong>#21 Переопределение шрифта</strong>
+              <span>Принудительный шрифт интерфейса на вкладках</span>
+            </div>
+            <select data-key="pageFontOverride">
+              <option value="site-default">Шрифт сайта (по умолчанию)</option>
+              <option value="system-ui">System UI</option>
+              <option value="Inter">Inter</option>
+              <option value="JetBrains Mono">JetBrains Mono</option>
+              <option value="serif">Serif (С засечками)</option>
+            </select>
+          </label>
+
+          <label class="field switch">
+            <div>
+              <strong>#22 Плавные анимации переходов</strong>
+              <span>Анимации при наведении и смене палитры</span>
+            </div>
+            <input type="checkbox" data-key="animationsEnabled" />
+          </label>
+        </div>
+      </section>
+
+      <!-- SECTION 4 -->
+      <section id="sec-newtab" class="card glass">
+        <h3>4. Новая вкладка (New Tab)</h3>
+        <div class="grid">
+          <label class="field">
+            <div>
+              <strong>#23 Фон новой вкладки</strong>
+              <span>Использовать текущие обои рабочего стола или градиент</span>
+            </div>
+            <select data-key="newTabWallpaperMode">
+              <option value="colorshell-wallpaper">Обои Colorshell (живая синхронизация)</option>
+              <option value="gradient-mesh">OKLCH градиентная сетка</option>
+              <option value="solid-canvas">Чистый фон темы</option>
+            </select>
+          </label>
+
+          <label class="field range">
+            <div class="range-head">
+              <strong>#24 Размытие обоев новой вкладки</strong>
+              <span class="val" data-val-for="newTabWallpaperBlur">14px</span>
+            </div>
+            <input type="range" data-key="newTabWallpaperBlur" min="0" max="40" step="1" data-suffix="px" />
+          </label>
+
+          <label class="field range">
+            <div class="range-head">
+              <strong>#25 Затемнение фона новой вкладки</strong>
+              <span class="val" data-val-for="newTabWallpaperDim">42%</span>
+            </div>
+            <input type="range" data-key="newTabWallpaperDim" min="0" max="85" step="1" data-suffix="%" />
+          </label>
+
+          <label class="field switch">
+            <div>
+              <strong>#26 Показывать часы и дату</strong>
+              <span>Крупный стеклянный виджет времени по центру</span>
+            </div>
+            <input type="checkbox" data-key="newTabShowClock" />
+          </label>
+
+          <label class="field switch">
+            <div>
+              <strong>#27 Показывать панель палитры Colorshell</strong>
+              <span>Индикатор текущих цветов с копированием HEX по клику</span>
+            </div>
+            <input type="checkbox" data-key="newTabShowPalette" />
+          </label>
+
+          <label class="field">
+            <div>
+              <strong>#28 Поисковая система новой вкладки</strong>
+              <span>Поисковик в адресной строке новой вкладки</span>
+            </div>
+            <select data-key="newTabSearchEngine">
+              <option value="google">Google</option>
+              <option value="duckduckgo">DuckDuckGo</option>
+              <option value="startpage">Startpage</option>
+              <option value="yandex">Яндекс</option>
+              <option value="bing">Bing</option>
+            </select>
+          </label>
+
+          <label class="field switch">
+            <div>
+              <strong>#29 Компактный режим новой вкладки</strong>
+              <span>Уменьшенные отступы между блоками</span>
+            </div>
+            <input type="checkbox" data-key="newTabCompactMode" />
+          </label>
+
+          <div class="field full-span">
+            <div>
+              <strong>#30 Быстрые ссылки новой вкладки</strong>
+              <span>Добавляйте или удаляйте плитки быстрого доступа</span>
+            </div>
+            <div id="links-editor" class="links-editor"></div>
+            <div class="link-add-row">
+              <input id="new-link-title" type="text" placeholder="Название (напр. GitHub)" />
+              <input id="new-link-url" type="url" placeholder="https://github.com" />
+              <button id="btn-add-link" class="btn primary" type="button">Добавить</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 5 -->
+      <section id="sec-advanced" class="card glass">
+        <h3>5. Исключения доменов и свой CSS</h3>
+        <div class="grid">
+          <label class="field full-span">
+            <div>
+              <strong>#31 Исключённые домены (по одному на строку)</strong>
+              <span>На этих сайтах расширение не будет менять стили вкладок</span>
+            </div>
+            <textarea data-key="excludedDomains" rows="4" placeholder="localhost&#10;youtube.com&#10;figma.com"></textarea>
+          </label>
+
+          <label class="field full-span">
+            <div>
+              <strong>#32 Пользовательский CSS для всех вкладок</strong>
+              <span>Дополнительные CSS-правила (доступны переменные --cs-bg, --cs-accent, --cs-blur, --cs-radius)</span>
+            </div>
+            <textarea data-key="customUserCss" rows="5" placeholder="/* Например: body { letter-spacing: 0.01em; } */"></textarea>
+          </label>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="../shared/defaults.js"></script>
+  <script src="../shared/palette.js"></script>
+  <script src="options.js"></script>
+</body>
+</html>

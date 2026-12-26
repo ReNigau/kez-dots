@@ -1,0 +1,15 @@
+# Backups & OS junk
+*.bak
+*.orig
+*~
+.DS_Store
+Thumbs.db
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Local runtime/state overrides
+.cache/
+.local-state/

@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+"""Generate and sync Firefox frosted-glass CSS tokens and palette cache with colorshell."""
+
+from __future__ import annotations
+
+import argparse
+import configparser
+import hashlib
+import json
+import math
+import os
+import re
+from pathlib import Path
+import sys
+
+HOME = Path.home()
+XDG_CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config"))
+XDG_DATA_HOME = Path(os.environ.get("XDG_DATA_HOME", HOME / ".local/share"))
+XDG_CACHE_HOME = Path(os.environ.get("XDG_CACHE_HOME", HOME / ".cache"))
+
+COLORSHELL_CONFIG = XDG_CONFIG_HOME / "colorshell" / "config.json"
+PYWAL_CACHE_PRIMARY = XDG_CACHE_HOME / "colorshell" / "colorends" / "pywal16" / "colors.json"
+PYWAL_CACHE_FALLBACK = XDG_CACHE_HOME / "wal" / "colors.json"
+WALLPAPER_MAIN = XDG_CACHE_HOME / "colorshell" / "wallpapers" / "MAIN"
+
+FIREFOX_DIR = XDG_CONFIG_HOME / "mozilla" / "firefox"
+OUT_DIR = XDG_CACHE_HOME / "colorshell" / "firefox"
+PALETTE_JSON_PATH = OUT_DIR / "palette.json"
+WALLPAPER_PREVIEW_PATH = OUT_DIR / "wallpaper-preview.jpg"
+STATE_FILE = OUT_DIR / "state.json"
+
+
+def hex_to_srgb(value: str) -> tuple[float, float, float]:
+    h = value.strip().lstrip("#")
+    if len(h) == 3:
+        h = "".join(c * 2 for c in h)
+    if len(h) < 6:
+        raise ValueError(f"Invalid hex color: {value}")
+    return tuple(int(h[i : i + 2], 16) / 255.0 for i in (0, 2, 4))
+
+
+def srgb_to_hex(rgb: tuple[float, float, float]) -> str:
+    r, g, b = (max(0, min(255, round(x * 255))) for x in rgb)
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
+def srgb_to_rgb_str(rgb: tuple[float, float, float]) -> str:
+    r, g, b = (max(0, min(255, round(x * 255))) for x in rgb)
+    return f"{r}, {g}, {b}"
+
+
+def srgb_to_lin(c: float) -> float:
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def lin_to_srgb(c: float) -> float:
+    c = max(0.0, min(1.0, c))
+    return 12.92 * c if c <= 0.0031308 else 1.055 * (c ** (1.0 / 2.4)) - 0.055
+
+
+def srgb_to_oklch(rgb: tuple[float, float, float]) -> tuple[float, float, float]:
+    r, g, b = (srgb_to_lin(x) for x in rgb)
+    l = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b
+    m = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b
+    s = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b
+    l_ = math.copysign(abs(l) ** (1.0 / 3.0), l)
+    m_ = math.copysign(abs(m) ** (1.0 / 3.0), m)
+    s_ = math.copysign(abs(s) ** (1.0 / 3.0), s)
+    L = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_
+    a = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_
+    b_ = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+    return L, math.hypot(a, b_), math.atan2(b_, a)
+
+
+def oklch_to_srgb(L: float, C: float, H: float) -> tuple[float, float, float]:
+    L = max(0.0, min(1.0, L))
+    C = max(0.0, C)
+    for scale in (1.0, 0.85, 0.7, 0.55, 0.4, 0.25, 0.1, 0.0):
+        c_try = C * scale
+        a = c_try * math.cos(H)
+        b_ = c_try * math.sin(H)
+        l_ = L + 0.3963377774 * a + 0.2158037573 * b_
+        m_ = L - 0.1055613458 * a - 0.0638541728 * b_
+        s_ = L - 0.0894841775 * a - 1.2914855480 * b_
+        l, m, s = l_ ** 3, m_ ** 3, s_ ** 3
+        r = +4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s
+        g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s
+        b = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+        if -0.002 <= r <= 1.002 and -0.002 <= g <= 1.002 and -0.002 <= b <= 1.002:
+            return (lin_to_srgb(r), lin_to_srgb(g), lin_to_srgb(b))
+    v = lin_to_srgb(L ** 3)
+    return (v, v, v)
+
+
+def mix_srgb(
+    c1: tuple[float, float, float], c2: tuple[float, float, float], t: float
+) -> tuple[float, float, float]:
+    return tuple(c1[i] * (1.0 - t) + c2[i] * t for i in range(3))
+
+
+def rel_luminance(rgb: tuple[float, float, float]) -> float:
+    r, g, b = (srgb_to_lin(x) for x in rgb)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def contrast_ratio(fg: tuple[float, float, float], bg: tuple[float, float, float]) -> float:
+    l1, l2 = rel_luminance(fg), rel_luminance(bg)
+    hi, lo = max(l1, l2), min(l1, l2)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def best_on_color(bg: tuple[float, float, float]) -> tuple[float, float, float]:
+    dark = hex_to_srgb("#0d0e14")
+    light = hex_to_srgb("#ffffff")
+    return dark if contrast_ratio(dark, bg) >= contrast_ratio(light, bg) else light
+
+
+def parse_css_color(expr: str) -> tuple[float, float, float]:
+    expr = expr.strip()
+    if expr.startswith("#"):
+        return hex_to_srgb(expr)
+    m = re.match(r"rgba?\(([^)]+)\)", expr, re.IGNORECASE)
+    if m:
+        parts = [p.strip() for p in re.split(r"[,\s/]+", m.group(1)) if p.strip()]
+        vals = [float(p.rstrip("%")) * (2.55 if p.endswith("%") else 1.0) for p in parts[:3]]
+        return tuple(max(0.0, min(1.0, v / 255.0)) for v in vals)
+    m = re.match(r"oklch\(([^)]+)\)", expr, re.IGNORECASE)
+    if m:
+        parts = [p.strip() for p in m.group(1).split("/")[0].split() if p.strip()]
+        L = float(parts[0].rstrip("%")) / (100.0 if parts[0].endswith("%") else 1.0)
+        C = float(parts[1])
+        H_deg = float(parts[2].rstrip("deg"))
+        return oklch_to_srgb(L, C, math.radians(H_deg))
+    raise ValueError(f"Unsupported color format: {expr}")
+
+
+def load_colorshell_config() -> dict:
+    if COLORSHELL_CONFIG.is_file():
+        try:
+            return json.loads(COLORSHELL_CONFIG.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {}
+
+
+def load_wal_data() -> dict | None:
+    for path in (PYWAL_CACHE_PRIMARY, PYWAL_CACHE_FALLBACK):
+        if path.is_file():
+            try:
+                return json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+    return None
+
+
+def resolve_wallpaper_path(wal: dict | None) -> Path | None:
+    if WALLPAPER_MAIN.exists():
+        try:
+            resolved = WALLPAPER_MAIN.resolve()
+            if resolved.is_file():
+                return resolved
+        except Exception:
+            pass
+    if wal and isinstance(wal.get("wallpaper"), str):
+        p = Path(wal["wallpaper"]).expanduser()
+        if p.is_file():
+            return p
+    return None
+
+
+def compute_palette(cfg: dict, wal: dict | None) -> dict:
+    color_cfg = cfg.get("color", {})
+    engine = str(color_cfg.get("engine", "pywal16")).lower()
+    scheme_cfg = str(color_cfg.get("scheme", "")).lower()
+
+    raw_colors: dict[str, str] = {}
+    if engine == "static" and isinstance(color_cfg.get("static"), dict):
+        st = color_cfg["static"]
+        bg_raw = parse_css_color(st.get("bg_primary", "#181825"))
+        sec_raw = parse_css_color(st.get("bg_secondary", "#1e1e2e"))
+        ter_raw = parse_css_color(st.get("bg_tertiary", "#313244"))
+        fg_raw = parse_css_color(st.get("fg_primary", "#cdd6f4"))
+        is_light = scheme_cfg == "light" or (scheme_cfg != "dark" and rel_luminance(bg_raw) > 0.45)
+        Lbg, Cbg, Hbg = srgb_to_oklch(bg_raw)
+        c1, c2, c3, c4, c5 = sec_raw, ter_raw, ter_raw, ter_raw, sec_raw
+        Lfg, Cfg, Hfg = srgb_to_oklch(fg_raw)
+        raw_colors = {
+            "background": srgb_to_hex(bg_raw),
+            "foreground": srgb_to_hex(fg_raw),
+            "color1": srgb_to_hex(c1),
+            "color2": srgb_to_hex(c2),
+            "color3": srgb_to_hex(c3),
+            "color4": srgb_to_hex(c4),
+            "color5": srgb_to_hex(c5),
+        }
+    else:
+        if not wal:
+            raise RuntimeError("No colorshell pywal colors.json found")
+        special = wal["special"]
+        colors = wal["colors"]
+        bg_raw = hex_to_srgb(special["background"])
+        fg_raw = hex_to_srgb(special["foreground"])
+        c1 = hex_to_srgb(colors["color1"])
+        c2 = hex_to_srgb(colors["color2"])
+        c3 = hex_to_srgb(colors["color3"])
+        c4 = hex_to_srgb(colors["color4"])
+        c5 = hex_to_srgb(colors["color5"])
+        is_light = scheme_cfg == "light" or (scheme_cfg != "dark" and rel_luminance(bg_raw) > 0.45)
+        Lbg, Cbg, Hbg = srgb_to_oklch(bg_raw)
+        Lfg, Cfg, Hfg = srgb_to_oklch(fg_raw)
+        raw_colors = {"background": special["background"], "foreground": special["foreground"], **colors}
+
+    _, C1, H1 = srgb_to_oklch(c1)
+    _, C2, H2 = srgb_to_oklch(c2)
+    L3, C3, H3 = srgb_to_oklch(c3)
+    L4, C4, H4 = srgb_to_oklch(c4)
+    L5, C5, H5 = srgb_to_oklch(c5)
+    colorful = engine == "pywal16colorful"
+
+    if not is_light:
+        canvas_L = min(max(Lbg * 0.72, 0.115), 0.155)
+        canvas_C = min(max(C1, Cbg), 0.032)
+        canvas_H = H1 if C1 > 0.005 else Hbg
+        bg_canvas = oklch_to_srgb(canvas_L, canvas_C, canvas_H)
+        bg_elevated = oklch_to_srgb(canvas_L + 0.045, min(canvas_C + 0.006, 0.038), canvas_H)
+        bg_surface = oklch_to_srgb(canvas_L + 0.065, min(canvas_C + 0.008, 0.040), canvas_H)
+        bg_hover = oklch_to_srgb(canvas_L + 0.090, min(canvas_C + 0.010, 0.044), canvas_H)
+        bg_active = oklch_to_srgb(0.26, min(max(C4, 0.055), 0.088), H4)
+
+        fg_primary = oklch_to_srgb(0.945, min(Cfg, 0.015), Hfg)
+        fg_bold = oklch_to_srgb(0.975, min(Cfg, 0.010), Hfg)
+        fg_secondary = oklch_to_srgb(0.72, min(max(C4, 0.014), 0.028), H4)
+        fg_muted = oklch_to_srgb(0.55, min(max(C1, 0.012), 0.022), H4)
+
+        accent_primary = oklch_to_srgb(max(L4, 0.76), max(C4, 0.13), H4)
+        accent_secondary = oklch_to_srgb(max(L5, 0.74), max(C5, 0.11), H5)
+        accent_tertiary = oklch_to_srgb(max(L3, 0.75), max(C3, 0.11), H3)
+        accent_btn = oklch_to_srgb(0.54, max(C4, 0.12), H4)
+        glass_tint = (1.0, 1.0, 1.0)
+        hairline = mix_srgb(bg_canvas, glass_tint, 0.11)
+        danger = hex_to_srgb("#f26d78")
+        positive = hex_to_srgb("#6bd68a")
+        warning = hex_to_srgb("#e8b86b")
+    else:
+        canvas_L = 0.925
+        canvas_C = min(max(C1, Cbg), 0.024)
+        canvas_H = H1 if C1 > 0.005 else Hbg
+        bg_canvas = oklch_to_srgb(canvas_L, canvas_C, canvas_H)
+        bg_elevated = oklch_to_srgb(0.965, min(canvas_C, 0.020), canvas_H)
+        bg_surface = oklch_to_srgb(0.985, min(canvas_C, 0.018), canvas_H)
+        bg_hover = oklch_to_srgb(0.885, min(canvas_C + 0.008, 0.032), canvas_H)
+        bg_active = oklch_to_srgb(0.845, min(max(C4, 0.055), 0.085), H4)
+
+        fg_primary = oklch_to_srgb(0.18, min(Cfg, 0.020), Hfg)
+        fg_bold = oklch_to_srgb(0.12, min(Cfg, 0.015), Hfg)
+        fg_secondary = oklch_to_srgb(0.42, min(max(C4, 0.018), 0.032), H4)
+        fg_muted = oklch_to_srgb(0.56, min(max(C1, 0.014), 0.024), H4)
+
+        accent_primary = oklch_to_srgb(min(max(L4, 0.45), 0.54), max(C4, 0.14), H4)
+        accent_secondary = oklch_to_srgb(min(max(L5, 0.46), 0.54), max(C5, 0.12), H5)
+        accent_tertiary = oklch_to_srgb(min(max(L3, 0.46), 0.54), max(C3, 0.12), H3)
+        accent_btn = oklch_to_srgb(0.48, max(C4, 0.13), H4)
+        glass_tint = (0.0, 0.0, 0.0)
+        hairline = mix_srgb(bg_canvas, glass_tint, 0.10)
+        danger = hex_to_srgb("#cf3c48")
+        positive = hex_to_srgb("#289448")
+        warning = hex_to_srgb("#b87b1e")
+
+    on_accent = best_on_color(accent_primary)
+    on_accent_btn = best_on_color(accent_btn)
+    active_tab_bg = mix_srgb(bg_elevated, accent_primary, 0.16)
+
+    named = {
+        "bgCanvas": bg_canvas,
+        "bgElevated": bg_elevated,
+        "bgSurface": bg_surface,
+        "bgHover": bg_hover,
+        "bgActive": bg_active,
+        "activeTabBg": active_tab_bg,
+        "fgPrimary": fg_primary,
+        "fgBold": fg_bold,
+        "fgSecondary": fg_secondary,
+        "fgMuted": fg_muted,
+        "accentPrimary": accent_primary,
+        "accentSecondary": accent_secondary,
+        "accentTertiary": accent_tertiary,
+        "accentBtn": accent_btn,
+        "onAccent": on_accent,
+        "onAccentBtn": on_accent_btn,
+        "hairline": hairline,
+        "danger": danger,
+        "positive": positive,
+        "warning": warning,
+    }
+
+    tokens_hex = {k: srgb_to_hex(v) for k, v in named.items()}
+    tokens_rgb = {k: srgb_to_rgb_str(v) for k, v in named.items()}
+
+    return {
+        "isLight": is_light,
+        "engine": engine,
+        "colorful": colorful,
+        "tokens": tokens_hex,
+        "tokensRgb": tokens_rgb,
+        "raw": raw_colors,
+    }
+
+
+def format_tokens_css(palette: dict) -> str:
+    t = palette["tokens"]
+    r = palette["tokensRgb"]
+    scheme = "light" if palette["isLight"] else "dark"
+    lines = [
+        "/* Auto-generated by sync-firefox-theme — do not edit manually */",
+        ":root {",
+        f"  color-scheme: {scheme};",
+    ]
+    for key, val in t.items():
+        kebab = re.sub(r"([A-Z])", lambda m: "-" + m.group(1).lower(), key)
+        lines.append(f"  --cs-{kebab}: {val};")
+        lines.append(f"  --cs-{kebab}-rgb: {r[key]};")
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+def discover_firefox_profiles() -> list[Path]:
+    profiles: list[Path] = []
+    ini_path = FIREFOX_DIR / "profiles.ini"
+    if ini_path.is_file():
+        cp = configparser.ConfigParser()
+        cp.read(ini_path, encoding="utf-8")
+        for section in cp.sections():
+            if not section.startswith("Profile"):
+                continue
+            rel = cp.get(section, "IsRelative", fallback="1") == "1"
+            p = cp.get(section, "Path", fallback="")
+            if not p:
+                continue
+            prof_dir = (FIREFOX_DIR / p) if rel else Path(p)
+            if prof_dir.is_dir():
+                profiles.append(prof_dir)
+    if not profiles and FIREFOX_DIR.is_dir():
+        for child in FIREFOX_DIR.iterdir():
+            if child.is_dir() and (child / "prefs.js").is_file():
+                profiles.append(child)
+    return profiles
+
+
+def update_wallpaper_preview(wallpaper: Path | None) -> str | None:
+    if not wallpaper or not wallpaper.is_file():
+        return None
+    try:
+        from PIL import Image, ImageOps
+    except Exception:
+        return None
+
+    try:
+        stat = wallpaper.stat()
+        meta_path = OUT_DIR / "wallpaper-meta.txt"
+        meta_key = f"{wallpaper}:{stat.st_mtime_ns}:{stat.st_size}"
+        if WALLPAPER_PREVIEW_PATH.is_file() and meta_path.is_file():
+            if meta_path.read_text(encoding="utf-8").strip() == meta_key:
+                return str(WALLPAPER_PREVIEW_PATH)
+
+        with Image.open(wallpaper) as img:
+            img = ImageOps.exif_transpose(img).convert("RGB")
+            img.thumbnail((1920, 1080), Image.Resampling.LANCZOS)
+            tmp = OUT_DIR / ".wallpaper-preview.tmp.jpg"
+            img.save(tmp, format="JPEG", quality=84, optimize=True)
+            tmp.replace(WALLPAPER_PREVIEW_PATH)
+        meta_path.write_text(meta_key + "\n", encoding="utf-8")
+        return str(WALLPAPER_PREVIEW_PATH)
+    except Exception:
+        return None
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Sync Firefox frosted-glass theme with colorshell.")
+    parser.add_argument("--force", action="store_true", help="Rebuild outputs even if unchanged")
+    parser.add_argument("--quiet", action="store_true", help="Suppress informational logs")
+    parser.add_argument("--apply", action="store_true", help="Compatibility flag (no-op)")
+    args = parser.parse_args()
+
+    cfg = load_colorshell_config()
+    wal = load_wal_data()
+    if not wal and str(cfg.get("color", {}).get("engine", "pywal16")).lower() != "static":
+        return 0
+
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    wallpaper = resolve_wallpaper_path(wal)
+    preview_path = update_wallpaper_preview(wallpaper)
+
+    palette = compute_palette(cfg, wal)
+    palette["wallpaperPath"] = str(wallpaper) if wallpaper else None
+    palette["wallpaperPreviewPath"] = preview_path
+
+    tokens_css = format_tokens_css(palette)
+    sig_payload = json.dumps(palette, sort_keys=True) + tokens_css
+    signature = hashlib.sha256(sig_payload.encode("utf-8")).hexdigest()
+    palette["signature"] = signature
+
+    already_current = (
+        not args.force
+        and STATE_FILE.is_file()
+        and PALETTE_JSON_PATH.is_file()
+        and STATE_FILE.read_text(encoding="utf-8").strip() == signature
+    )
+
+    profiles = discover_firefox_profiles()
+    missing_css = any(not (p / "chrome" / "colorshell-tokens.css").is_file() for p in profiles)
+
+    if already_current and not missing_css:
+        return 0
+
+    tmp_json = OUT_DIR / ".palette.json.tmp"
+    tmp_json.write_text(json.dumps(palette, indent=2), encoding="utf-8")
+    tmp_json.replace(PALETTE_JSON_PATH)
+
+    for prof in profiles:
+        chrome_dir = prof / "chrome"
+        chrome_dir.mkdir(parents=True, exist_ok=True)
+        (chrome_dir / "colorshell-tokens.css").write_text(tokens_css, encoding="utf-8")
+
+    STATE_FILE.write_text(signature + "\n", encoding="utf-8")
+
+    if not args.quiet:
+        t = palette["tokens"]
+        print(
+            f"Synced Firefox colorshell theme (bg={t['bgCanvas']}, accent={t['accentPrimary']}, "
+            f"light={palette['isLight']}, profiles={len(profiles)})"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

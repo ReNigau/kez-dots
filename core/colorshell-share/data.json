@@ -1,0 +1,13 @@
+{
+    "control_center": {},
+    "night_light": {
+        "temperature": 6000,
+        "gamma": 100,
+        "identity": true
+    },
+    "desktop_clock": {
+        "x": 62,
+        "y": 276
+    },
+    "runner_style": "expressive"
+}

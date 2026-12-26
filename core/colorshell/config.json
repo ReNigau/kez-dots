@@ -1,0 +1,45 @@
+{
+    "notifications": {
+        "timeout_low": 4000,
+        "timeout_normal": 6000,
+        "timeout_critical": 0,
+        "position_h": "right",
+        "position_v": "top",
+        "dismiss_on_unhover": false,
+        "hold_on_hover": true
+    },
+    "night_light": {
+        "save_on_shutdown": true
+    },
+    "screen_recording": {
+        "include_audio": true
+    },
+    "wallpaper": {
+        "positioning": "cover",
+        "color_mode": "darken",
+        "splash": false
+    },
+    "workspaces": {
+        "always_show_id": true,
+        "enable_helper": true,
+        "hide_if_single": false
+    },
+    "aliases": {
+        "terminal": "kitty",
+        "file_manager": "dolphin",
+        "media": "dotify"
+    },
+    "runner": {
+        "search_on_open": false,
+        "max_results": 24,
+        "ignore_empty_search": true,
+        "show_tips": true
+    },
+    "clock": {
+        "date_format": "%A %d, %H:%M"
+    },
+    "misc": {
+        "play_bell_on_volume_change": true,
+        "match_window_border_color": true
+    }
+}

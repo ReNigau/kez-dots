@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>New Tab — Colorshell</title>
+  <link rel="stylesheet" href="newtab.css" />
+</head>
+<body>
+  <div id="bg-layer" class="bg-layer"></div>
+  <div id="bg-dim" class="bg-dim"></div>
+
+  <main id="container" class="container">
+    <header id="clock-block" class="clock-block glass-card">
+      <div id="clock-time" class="clock-time">00:00</div>
+      <div id="clock-date" class="clock-date">...</div>
+    </header>
+
+    <form id="search-form" class="search-form glass-card" autocomplete="off">
+      <span id="search-badge" class="search-badge">Google</span>
+      <input id="search-input" class="search-input" type="text" placeholder="Поиск в интернете или URL..." autofocus />
+      <button type="submit" class="search-btn">Найти</button>
+    </form>
+
+    <section id="links-grid" class="links-grid"></section>
+
+    <footer id="palette-bar" class="palette-bar glass-card">
+      <div class="palette-meta">
+        <span id="palette-status" class="palette-status">Colorshell Sync</span>
+        <span id="wallpaper-name" class="wallpaper-name"></span>
+      </div>
+      <div id="swatches" class="swatches"></div>
+      <div class="palette-actions">
+        <button id="btn-sync" class="action-btn" type="button">Обновить</button>
+        <button id="btn-options" class="action-btn primary" type="button">Настройки (30+)</button>
+      </div>
+    </footer>
+  </main>
+
+  <script src="../shared/defaults.js"></script>
+  <script src="../shared/palette.js"></script>
+  <script src="newtab.js"></script>
+</body>
+</html>

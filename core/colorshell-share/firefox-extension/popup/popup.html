@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <title>Colorshell Glass Sync</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="wrap">
+    <header class="head">
+      <div>
+        <h1>Colorshell Glass</h1>
+        <p id="sync-status" class="status">Проверка...</p>
+      </div>
+      <span id="accent-dot" class="accent-dot"></span>
+    </header>
+
+    <section class="presets">
+      <button class="preset-btn" data-preset="colorshell">Colorshell</button>
+      <button class="preset-btn" data-preset="cyberpunk">Cyberpunk</button>
+      <button class="preset-btn" data-preset="nordicGlass">Nordic</button>
+      <button class="preset-btn" data-preset="frostLight">Frost</button>
+    </section>
+
+    <section class="toggles">
+      <label class="row">
+        <span>Синхронизация Colorshell</span>
+        <input type="checkbox" id="toggle-sync" />
+      </label>
+      <label class="row">
+        <span>Тема окна Firefox</span>
+        <input type="checkbox" id="toggle-chrome" />
+      </label>
+      <label class="row">
+        <span>Стилизация всех вкладок</span>
+        <input type="checkbox" id="toggle-pages" />
+      </label>
+    </section>
+
+    <section class="sliders">
+      <label class="slider-row">
+        <div class="slider-top">
+          <span>Размытие стекла</span>
+          <span id="val-blur">18px</span>
+        </div>
+        <input type="range" id="range-blur" min="0" max="40" step="1" />
+      </label>
+      <label class="slider-row">
+        <div class="slider-top">
+          <span>Прозрачность панели</span>
+          <span id="val-chrome">78%</span>
+        </div>
+        <input type="range" id="range-chrome" min="35" max="100" step="1" />
+      </label>
+    </section>
+
+    <section class="actions">
+      <button id="btn-exclude" class="btn secondary" type="button">Исключить этот сайт</button>
+      <div class="btn-pair">
+        <button id="btn-force-sync" class="btn" type="button">Синхр.</button>
+        <button id="btn-open-options" class="btn primary" type="button">Все настройки (30+)</button>
+      </div>
+    </section>
+  </div>
+
+  <script src="../shared/defaults.js"></script>
+  <script src="../shared/palette.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

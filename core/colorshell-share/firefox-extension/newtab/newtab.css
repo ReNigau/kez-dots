@@ -1,0 +1,289 @@
+:root {
+  --nt-bg: #0e0c14;
+  --nt-elevated: rgba(24, 21, 35, 0.72);
+  --nt-surface: rgba(31, 27, 44, 0.76);
+  --nt-fg: #ece8f4;
+  --nt-fg-bold: #ffffff;
+  --nt-fg-muted: #a9a1bd;
+  --nt-accent: #dd92db;
+  --nt-accent-2: #9fd6d2;
+  --nt-on-accent: #0d0e14;
+  --nt-border: rgba(255, 255, 255, 0.14);
+  --nt-blur: 18px;
+  --nt-radius: 16px;
+  --nt-wp-blur: 14px;
+  --nt-wp-dim: 0.42;
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html, body {
+  width: 100%;
+  min-height: 100vh;
+  background: var(--nt-bg);
+  color: var(--nt-fg);
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  overflow-x: hidden;
+}
+
+.bg-layer {
+  position: fixed;
+  inset: -32px;
+  z-index: 0;
+  background-position: center;
+  background-size: cover;
+  background-repeat: no-repeat;
+  filter: blur(var(--nt-wp-blur));
+  transform: scale(1.05);
+  transition: filter 250ms ease, background 350ms ease;
+}
+
+.bg-layer.gradient-mesh {
+  background:
+    radial-gradient(circle at 18% 22%, color-mix(in srgb, var(--nt-accent) 42%, transparent), transparent 48%),
+    radial-gradient(circle at 82% 28%, color-mix(in srgb, var(--nt-accent-2) 34%, transparent), transparent 46%),
+    radial-gradient(circle at 50% 85%, color-mix(in srgb, var(--nt-accent) 26%, transparent), transparent 55%),
+    var(--nt-bg);
+}
+
+.bg-dim {
+  position: fixed;
+  inset: 0;
+  z-index: 1;
+  background: rgba(8, 8, 12, var(--nt-wp-dim));
+  pointer-events: none;
+}
+
+.container {
+  position: relative;
+  z-index: 2;
+  max-width: 920px;
+  min-height: 100vh;
+  margin: 0 auto;
+  padding: 48px 24px 32px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 24px;
+}
+
+.container.compact {
+  gap: 14px;
+  padding: 28px 20px;
+}
+
+.glass-card {
+  background: var(--nt-elevated);
+  backdrop-filter: blur(var(--nt-blur)) saturate(1.25);
+  border: 1px solid var(--nt-border);
+  border-radius: var(--nt-radius);
+  box-shadow: 0 12px 38px rgba(0, 0, 0, 0.28);
+}
+
+.clock-block {
+  padding: 20px 42px;
+  text-align: center;
+}
+
+.clock-time {
+  font-size: clamp(2.8rem, 6vw, 4.5rem);
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  color: var(--nt-fg-bold);
+  line-height: 1.05;
+}
+
+.clock-date {
+  margin-top: 6px;
+  font-size: 0.98rem;
+  color: var(--nt-fg-muted);
+  text-transform: capitalize;
+}
+
+.search-form {
+  width: 100%;
+  max-width: 680px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+}
+
+.search-badge {
+  padding: 7px 12px;
+  border-radius: calc(var(--nt-radius) * 0.65);
+  background: color-mix(in srgb, var(--nt-accent) 20%, transparent);
+  color: var(--nt-accent);
+  font-size: 0.82rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.search-input {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: none;
+  outline: none;
+  color: var(--nt-fg-bold);
+  font-size: 1.02rem;
+  padding: 8px 4px;
+}
+
+.search-input::placeholder {
+  color: var(--nt-fg-muted);
+}
+
+.search-btn {
+  padding: 9px 18px;
+  border: none;
+  border-radius: calc(var(--nt-radius) * 0.7);
+  background: var(--nt-accent);
+  color: var(--nt-on-accent);
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform 140ms ease, filter 140ms ease;
+}
+
+.search-btn:hover {
+  filter: brightness(1.08);
+  transform: translateY(-1px);
+}
+
+.links-grid {
+  width: 100%;
+  max-width: 780px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(118px, 1fr));
+  gap: 14px;
+}
+
+.link-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 18px 12px;
+  text-decoration: none;
+  color: var(--nt-fg);
+  background: var(--nt-surface);
+  backdrop-filter: blur(var(--nt-blur)) saturate(1.2);
+  border: 1px solid var(--nt-border);
+  border-radius: var(--nt-radius);
+  transition: transform 160ms ease, border-color 160ms ease, background-color 160ms ease;
+}
+
+.link-tile:hover {
+  transform: translateY(-3px);
+  border-color: color-mix(in srgb, var(--nt-accent) 65%, transparent);
+  background: color-mix(in srgb, var(--nt-accent) 16%, var(--nt-surface));
+}
+
+.link-monogram {
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  font-weight: 700;
+  font-size: 1.05rem;
+  background: color-mix(in srgb, var(--nt-accent) 24%, transparent);
+  color: var(--nt-accent);
+  border: 1px solid color-mix(in srgb, var(--nt-accent) 35%, transparent);
+}
+
+.link-title {
+  font-size: 0.86rem;
+  font-weight: 500;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.palette-bar {
+  width: 100%;
+  max-width: 780px;
+  padding: 12px 16px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.palette-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.palette-status {
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--nt-fg-bold);
+}
+
+.wallpaper-name {
+  font-size: 0.74rem;
+  color: var(--nt-fg-muted);
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.swatches {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.swatch {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(255, 255, 255, 0.25);
+  cursor: pointer;
+  transition: transform 140ms ease;
+}
+
+.swatch:hover {
+  transform: scale(1.18);
+}
+
+.palette-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.action-btn {
+  padding: 7px 13px;
+  border-radius: calc(var(--nt-radius) * 0.65);
+  border: 1px solid var(--nt-border);
+  background: transparent;
+  color: var(--nt-fg);
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.action-btn:hover {
+  background: color-mix(in srgb, var(--nt-fg) 10%, transparent);
+}
+
+.action-btn.primary {
+  background: var(--nt-accent);
+  color: var(--nt-on-accent);
+  border-color: transparent;
+}
+
+.hidden {
+  display: none !important;
+}

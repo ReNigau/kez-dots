@@ -1,0 +1,4 @@
+[Icon Theme]
+Name=Colorshell-Dynamic
+Comment=Bibata Modern cursor synced with colorshell wallpaper colors
+Inherits=breeze_cursors,Adwaita

@@ -1,0 +1,6 @@
+[Unit]
+Description=Sync Axiom frosted-glass theme with colorshell
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/sync-axiom-theme --quiet

@@ -1,0 +1,6 @@
+[Unit]
+Description=Sync Firefox frosted-glass theme with colorshell
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/sync-firefox-theme --apply --quiet
