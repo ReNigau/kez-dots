@@ -47,8 +47,9 @@ chmod +x install.sh
 | --- | --- |
 | `SUPER + Q` | Открыть терминал (`kitty`) |
 | `SUPER + Space` | Colorshell Runner |
-| `SUPER + N` | Control Center |
-| `SUPER + A` | Apps Window |
+| `SUPER + N` | Панель управления (`Пульт / Запись / Устройства`) |
+| `SUPER + A` | Dynamic Island |
+| `SUPER + R` | Запись отката (старт / стоп с последними настройками) |
 | `SUPER + X` | Logout Menu |
 | `SUPER + E` | Файловый менеджер (`hyprfm` / `dolphin-colorshell`) |
 | `SUPER + C` | Закрыть окно |

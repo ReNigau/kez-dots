@@ -12,7 +12,25 @@
         "save_on_shutdown": true
     },
     "screen_recording": {
-        "include_audio": true
+        "capture_mode": "screen",
+        "monitor": "",
+        "window_address": "active",
+        "window_class": "",
+        "window_title": "",
+        "include_audio": true,
+        "audio_device": "",
+        "include_mic": false,
+        "mic_device": "",
+        "fps": 30,
+        "quality": "medium",
+        "codec": "auto",
+        "extension": "mp4",
+        "include_cursor": true,
+        "play_sounds": true,
+        "show_indicator": true,
+        "indicator_position": "bottom-left",
+        "indicator_opacity": 0.32,
+        "retention_days": 3
     },
     "wallpaper": {
         "positioning": "cover",

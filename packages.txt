@@ -17,6 +17,9 @@ playerctl
 adwaita-fonts
 ttf-roboto
 xdg-user-dirs
+ffmpeg
+grim
+slurp
 
 [core-optional]
 hyprlock

@@ -332,7 +332,8 @@ hl.bind(mainMod .. " + V", hl.dsp.window.float({ action = "toggle" }))
 hl.bind(mainMod .. " + F", hl.dsp.window.fullscreen({ mode = "fullscreen", action = "toggle" }))
 hl.bind(mainMod .. " + space", hl.dsp.exec_cmd(menu))
 hl.bind(mainMod .. " + N", hl.dsp.exec_cmd(bin .. "colorshell toggle -w control-center"))
-hl.bind(mainMod .. " + A", hl.dsp.exec_cmd(bin .. "colorshell toggle -w apps-window"))
+hl.bind(mainMod .. " + A", hl.dsp.exec_cmd(bin .. "colorshell island"))
+hl.bind(mainMod .. " + R", hl.dsp.exec_cmd(bin .. "colorshell record toggle"))
 hl.bind(mainMod .. " + X", hl.dsp.exec_cmd(bin .. "colorshell toggle -w logout-menu"))
 if has_bin("axiom-browser") then
     hl.bind(mainMod .. " + W", hl.dsp.exec_cmd(bin .. "axiom-browser"))
@@ -536,6 +537,12 @@ hl.layer_rule({
 hl.layer_rule({
     name    = "glock-kill-layer",
     match   = { namespace = "^glock-kill$" },
+    no_anim = true,
+})
+
+hl.layer_rule({
+    name    = "recording-indicator-layer",
+    match   = { namespace = "^recording-indicator$" },
     no_anim = true,
 })
 
