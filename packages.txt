@@ -17,6 +17,8 @@ playerctl
 adwaita-fonts
 ttf-roboto
 xdg-user-dirs
+python
+patch
 ffmpeg
 grim
 slurp
