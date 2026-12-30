@@ -52369,5 +52369,8 @@ if [[ -r "$cfg/devices.js" && -r "$cfg/devices.py" ]]; then
     localDeviceButtons(),
     }' "$file" || exit 1
 fi
+if [[ -r "$cfg/notifications.sed" ]]; then
+    sed -i -f "$cfg/notifications.sed" "$file" || exit 1
+fi
 chmod +x "$file" || exit 1
 LD_PRELOAD='/usr/lib/libgtk4-layer-shell.so' "$file" "$@"

@@ -31,6 +31,8 @@ slurp
 [core-optional]
 hyprlock
 ddcutil
+libpulse
+sound-theme-freedesktop
 
 [terminal]
 kitty
