@@ -434,6 +434,7 @@ install_packages() {
             hyprland hyprpaper hyprpicker gjs libadwaita socat libnotify
             wireplumber brightnessctl network-manager-applet playerctl
             adwaita-fonts ttf-roboto xdg-user-dirs python patch
+            python-gobject python-cairo gtk4 gsettings-desktop-schemas glslang
         )
         if [[ "$NON_INTERACTIVE" == false ]] && confirm_prompt "Добавить hyprlock для экрана блокировки?" "Y"; then
             repo_pkgs+=(hyprlock)

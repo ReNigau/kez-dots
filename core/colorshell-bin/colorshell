@@ -52362,5 +52362,12 @@ if [[ "$ai" == codex ]]; then
         echo "Colorshell: could not add Codex/OpenCode, keeping bundled AI tab" >&2
     fi
 fi
+# Insert the device row in QuickDeck, alongside the network and audio controls.
+if [[ -r "$cfg/devices.js" && -r "$cfg/devices.py" ]]; then
+    sed -i -e "/^var QuickDeck = /,/^};$/ { /^};$/r $cfg/devices.js" -e '}' \
+           -e '/^var QuickDeck = /,/^};$/ { /class: "g-card", orientation: Gtk.Orientation.VERTICAL, spacing: 8, children:/i\
+    localDeviceButtons(),
+    }' "$file" || exit 1
+fi
 chmod +x "$file" || exit 1
 LD_PRELOAD='/usr/lib/libgtk4-layer-shell.so' "$file" "$@"
