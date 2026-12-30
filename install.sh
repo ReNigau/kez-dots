@@ -442,7 +442,7 @@ install_packages() {
     fi
 
     if [[ "${MODULE_SELECTED[terminal]}" -eq 1 ]]; then
-        repo_pkgs+=(kitty fish starship fastfetch eza bat)
+        repo_pkgs+=(kitty fish starship fastfetch eza bat python wl-clipboard)
     fi
 
     if [[ "${MODULE_SELECTED[visuals]}" -eq 1 ]]; then

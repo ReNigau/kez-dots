@@ -35,6 +35,8 @@ libpulse
 sound-theme-freedesktop
 
 [terminal]
+python
+wl-clipboard
 kitty
 fish
 starship
